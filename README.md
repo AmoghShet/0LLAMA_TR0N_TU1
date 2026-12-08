@@ -13,7 +13,7 @@ The app streams model thinking (cognitive trace) and assistant responses, suppor
 * Shared conversation history (session-only) + persistent ARES memory items
 * Keyboard shortcuts and slash commands for quick control
 * Minimal, Tron-themed UI using `textual` + `rich`
-* Ability to browse the web via DuckDuckGo
+* Web search with `/web`, via the `ddgs` library
 
 ---
 
@@ -26,6 +26,10 @@ The app streams model thinking (cognitive trace) and assistant responses, suppor
   * `textual`
   * `rich`
   * `httpx`
+  * `ddgs`
+  * `psutil`
+
+Install them with `pip install -r requirements.txt`.
 
 ---
 
@@ -69,8 +73,9 @@ if __name__ == "__main__":
 ## UI / Keybindings
 
 * `Ctrl+P` — Focus prompt input
-* `Ctrl+M` — Focus module list (left pane)
+* `Ctrl+T` — Focus module list (left pane)
 * `Ctrl+L` — Clear chat
+* `Esc` — Interrupt the reply in progress
 * `Ctrl+C` — Quit
 
 Use arrow keys + Enter to switch module in the left pane.
@@ -139,7 +144,7 @@ Unknown or malformed commands will be logged to the system pane.
   * Confirm Ollama is running and accessible at `http://localhost:11434` (or change the base URL).
   * Ensure at least one model is pulled locally (use the Ollama CLI: `ollama pull <model>`).
 * If no models are found the UI suggests: `Use ollama pull in another terminal`.
-* State file is best-effort: corrupted or unreadable state will be ignored (no crash).
+* A corrupted state file stops the app at startup with an error. It is not ignored, because the next save would overwrite the stored memories.
 
 ---
 
@@ -154,5 +159,5 @@ Unknown or malformed commands will be logged to the system pane.
 ## Development notes
 
 * `OllamaClient` uses `httpx.AsyncClient` and streams the Ollama `/api/chat` endpoint.
-* The app uses `textual.work` for background tasks (`refresh_models`, `send_message`) so the UI stays responsive while streaming.
+* The app uses `textual.work` for background tasks (`refresh_models`, `run_turn`) so the UI stays responsive while streaming.
 * System prompt is built in `_build_ares_system_prompt` and inserted as the first system message of the session.

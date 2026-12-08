@@ -1,0 +1,4 @@
+textual>=6.6
+httpx>=0.28
+ddgs>=9.16
+psutil>=7.1
