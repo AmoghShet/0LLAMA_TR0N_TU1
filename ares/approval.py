@@ -34,7 +34,8 @@ class ApprovalScreen(ModalScreen[Approval]):
             if request.warning:
                 yield Static(Text(request.warning, style=f"bold {theme.AMBER}"))
             yield Static(Text(theme.visible(request.target), style=theme.BODY), id="approval-target")
-            yield Static(Text(f"in {theme.visible(request.cwd)}", style=theme.MUTED))
+            if request.cwd:
+                yield Static(Text(f"in {theme.visible(request.cwd)}", style=theme.MUTED))
             if request.diff:
                 with VerticalScroll(id="approval-diff"):
                     yield Static(theme.diff_text(request.diff))

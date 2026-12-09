@@ -91,3 +91,10 @@ class RecordingIO:
     async def approve(self, request):
         self.requests.append(request)
         return self.approvals.pop(0)
+
+
+async def until(condition, pilot, timeout: float = 8.0) -> None:
+    """Wait for something that depends on another process, which may be slow under load."""
+    started = time.time()
+    while not condition() and time.time() - started < timeout:
+        await pilot.pause(0.05)

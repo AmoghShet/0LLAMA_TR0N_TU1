@@ -50,3 +50,48 @@ def clipboard(monkeypatch):
 
     monkeypatch.setattr(ares.app, "copy_to_clipboard", copied.append)
     return copied
+
+
+@pytest.fixture(autouse=True)
+def no_real_voice(monkeypatch, tmp_path):
+    """No test may start the real speech helper (it would open the microphone)."""
+    import ares.voice
+
+    monkeypatch.setattr(ares.voice, "HELPER", tmp_path / "no-such-helper")
+
+
+class FakeSink:
+    """Stands in for the loudspeaker: remembers what it was given and plays nothing."""
+
+    def __init__(self):
+        self.written = []
+        self.pending = 0
+        self.cleared = 0
+        self.closed = False
+
+    def write(self, samples):
+        self.written.append(samples)
+        self.pending += len(samples)
+
+    def clear(self):
+        self.pending = 0
+        self.cleared += 1
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def sink(monkeypatch):
+    """No test may open a real audio output stream."""
+    import ares.voice
+
+    made = FakeSink()
+    monkeypatch.setattr(ares.voice, "make_sink", lambda: made)
+    return made
+
+
+@pytest.fixture(autouse=True)
+def no_search_key(monkeypatch):
+    """Tests decide for themselves whether a search key exists; the real one is never used."""
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)

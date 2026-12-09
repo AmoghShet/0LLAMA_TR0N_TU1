@@ -56,7 +56,7 @@ def test_no_with_a_reason_continues_the_turn(fake, ares_home, workspace):
         await answer(pilot, "/no not there")
         await idle(app, pilot)
         assert not (workspace / "hello.txt").exists()
-        assert app.conv.messages[2]["content"] == "User denied this action. Reason: not there"
+        assert app.conv.messages[2]["content"].startswith("User denied this action. Reason: not there")
         assert app.conv.messages[-1]["content"] == "Understood."
     scenario(fake, ares_home, workspace, steps, [tool_reply(WRITE), text_reply("Understood.")])
 
@@ -110,11 +110,11 @@ def test_always_is_offered_for_reads_and_remembered(fake, ares_home, workspace, 
         assert "read a file outside the workspace" in shown and "/always" in shown
         await answer(pilot, "/always")
         await idle(app, pilot)
-        assert app.conv.messages[2]["content"].startswith("1| far away")
+        assert app.conv.messages[2]["content"].startswith("far away")
         await submit(app, pilot, "again")
         await idle(app, pilot)
         assert not isinstance(app.screen, ApprovalScreen)
-        assert app.conv.messages[-2]["content"].startswith("1| far away")
+        assert app.conv.messages[-2]["content"].startswith("far away")
     scenario(fake, ares_home, workspace, steps,
              [tool_reply(read), text_reply("Read."), tool_reply(read), text_reply("Read again.")])
 

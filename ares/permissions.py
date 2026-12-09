@@ -21,7 +21,9 @@ SHELL_FORBIDDEN_CHARS = set(";&|><$`\\\n")
 READ_ONLY_COMMANDS = {
     "ls", "cat", "head", "tail", "wc", "pwd", "stat", "du", "df", "which", "grep", "find",
 }
-GIT_READ_ONLY = {"status", "log", "diff", "show"}
+GIT_READ_ONLY = {"status", "log", "diff", "show", "rev-parse", "branch"}
+# "git branch" with a name creates or deletes a branch; only these listing forms are read-only.
+GIT_BRANCH_LISTING = {"--show-current", "-a", "-r", "-v", "-vv", "--list", "-l", "--all"}
 FIND_PATTERN_OPTIONS = {"-name", "-iname", "-path", "-ipath", "-regex", "-iregex"}
 FORBIDDEN_OPTIONS = {
     "*": {"-L", "-H", "-S"},
@@ -101,6 +103,8 @@ class Policy:
             if len(words) < 2 or words[1] not in GIT_READ_ONLY:
                 return None
             arguments = words[2:]
+            if words[1] == "branch" and not set(arguments) <= GIT_BRANCH_LISTING:
+                return None
         elif program in READ_ONLY_COMMANDS:
             arguments = words[1:]
         else:
@@ -130,6 +134,8 @@ class Policy:
                 continue
             if not is_pattern and (any(c in word for c in "*?[{") or word.startswith("~")):
                 return None
+            if program == "df":
+                continue  # df reports on file systems; its arguments are not files to read
             path = self.resolve(word)
             if not self.inside(path) or self.credential(path):
                 return None

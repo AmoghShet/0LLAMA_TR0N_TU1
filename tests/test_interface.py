@@ -60,7 +60,7 @@ def test_boot_lines_are_real_checks(fake, ares_home, workspace):
         text = transcript(app)
         assert f"SCAN     ollama at {fake.url} … ok" in text
         assert "TRACK    modules found … 4" in text and "CONNECT  permanence records … 0" in text
-        assert "POPULATE module qwen3.5:4b" in text and "tools: read_file, write_file, edit_file, run_shell" in text
+        assert "POPULATE module qwen3.5:4b" in text and "tools: read_file, write_file, edit_file, run_shell, web_fetch" in text
         assert app.title == "ARES"
     scenario(fake, ares_home, workspace, steps)
 
@@ -126,7 +126,7 @@ def test_long_tool_output_is_folded(fake, ares_home, workspace):
         await idle(app, pilot)
         folded = app.query_one(Collapsible)
         assert str(folded.title) == "output · 13 lines" and folded.collapsed
-        assert "1| row 0" in transcript(app)
+        assert "row 0\nrow 1" in transcript(app)
     scenario(fake, ares_home, workspace, steps,
              [tool_reply({"name": "read_file", "args": {"path": "long.txt"}}), text_reply("Twelve rows.")])
 

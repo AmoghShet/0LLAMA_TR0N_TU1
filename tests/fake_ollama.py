@@ -45,6 +45,7 @@ class FakeOllama:
         self.requests: List[Dict[str, Any]] = []
         self.unloads: List[str] = []
         self.script: List[List[Dict[str, Any]]] = []
+        self.spoken: List[str] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,6 +80,15 @@ class FakeOllama:
                     self._json(200, {"done": True, "done_reason": "unload"})
                 elif self.path == "/api/chat":
                     self._chat(body)
+                elif self.path == "/v1/audio/speech":
+                    fake.spoken.append(body["input"])
+                    samples = b"".join(int(8000 * ((i % 100) / 50 - 1)).to_bytes(2, "little", signed=True)
+                                       for i in range(2400))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/pcm")
+                    self.send_header("Content-Length", str(len(samples)))
+                    self.end_headers()
+                    self.wfile.write(samples)
                 else:
                     self._json(404, {"error": "not found"})
 

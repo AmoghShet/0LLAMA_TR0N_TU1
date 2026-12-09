@@ -57,10 +57,10 @@ def test_read_file_pages_with_line_numbers(policy, workspace):
     toolbox = box(policy)
     outcome, text = use(toolbox, "read_file", path="notes.txt")
     lines = text.splitlines()
-    assert outcome == "ran" and lines[0] == "1| line 1" and lines[149] == "150| line 150"
-    assert lines[-1] == "[more lines follow — call again with offset=151]"
+    assert outcome == "ran" and lines[0] == "line 1" and lines[149] == "line 150"
+    assert lines[-1] == "[lines 1-150; more lines follow — call again with offset=151]"
     outcome, text = use(toolbox, "read_file", path="notes.txt", offset=391, limit=50)
-    assert text.splitlines()[0] == "391| line 391" and text.splitlines()[-1] == "[end of file]"
+    assert text.splitlines()[0] == "line 391" and text.splitlines()[-1] == "[lines 391-400; end of file]"
     assert len(text.splitlines()) == 11
 
 
@@ -69,7 +69,7 @@ def test_read_file_caps_characters_at_a_line_boundary(policy, workspace):
     outcome, text = use(box(policy), "read_file", path="wide.txt")
     body = text.splitlines()[:-1]
     assert outcome == "ran" and len(body) == 4 and all(len(line) <= 1000 for line in body)
-    assert text.splitlines()[-1] == "[more lines follow — call again with offset=5]"
+    assert text.splitlines()[-1] == "[lines 1-4; more lines follow — call again with offset=5]"
 
 
 def test_read_file_cuts_one_enormous_line_without_loading_it_whole(policy, workspace):
@@ -79,7 +79,7 @@ def test_read_file_cuts_one_enormous_line_without_loading_it_whole(policy, works
     assert outcome == "ran" and first.endswith("[line cut]") and len(first) < 4100
     assert "offset=2" in text.splitlines()[-1]
     outcome, text = use(box(policy), "read_file", path="min.js", offset=2)
-    assert text == "2| second\n[end of file]"
+    assert text == "second\n[lines 2-2; end of file]"
 
 
 def test_read_file_lists_folders_and_refuses_what_it_cannot_show(policy, workspace):
@@ -108,7 +108,7 @@ def test_read_file_permission_rules(policy, workspace, tmp_path, ares_home):
     for path, target in expected.items():
         io = RecordingIO(approvals=[Approval("no", "not now")])
         outcome, text = use(toolbox, "read_file", io=io, path=path)
-        assert outcome == "denied" and text == "User denied this action. Reason: not now"
+        assert outcome == "denied" and text.startswith("User denied this action. Reason: not now")
         request = io.requests[0]
         assert request.allow_always and request.target == str(target)
         assert bool(request.warning) == (path == ".env")
@@ -121,7 +121,7 @@ def test_read_file_permission_rules(policy, workspace, tmp_path, ares_home):
     assert use(toolbox, "read_file", io=RecordingIO(approvals=[Approval("halt")]), path=".env")[0] == "halt"
 
     spill = store.write_spill(store.Paths(ares_home), "long output\n")
-    assert use(toolbox, "read_file", io=RecordingIO(), path=str(spill)) == ("ran", "1| long output\n[end of file]")
+    assert use(toolbox, "read_file", io=RecordingIO(), path=str(spill)) == ("ran", "long output\n[lines 1-1; end of file]")
 
 
 def test_tool_output_cannot_pose_as_a_harness_note(policy, workspace):
@@ -161,7 +161,7 @@ def test_writes_outside_or_on_protected_paths_are_refused_without_asking(policy,
 def test_home_folder_workspace_registers_no_write_or_shell_tool(ares_home, tmp_path):
     for workspace in (Path.home().resolve(), Path.home().resolve().parent):
         toolbox = build_toolbox(Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc"), store.Paths(ares_home))
-        assert toolbox.names() == ["read_file"]
+        assert toolbox.names() == ["read_file", "web_fetch"]
         assert any("write_file: offline" in line for line in toolbox.status_lines())
 
 
@@ -216,7 +216,7 @@ def test_edit_file_match_rules(policy, workspace):
     toolbox = box(policy)
 
     outcome, text = use(toolbox, "edit_file", io=YES(), path="app.py", old="missing()", new="z")
-    assert outcome == "failed" and "not found" in text and "without the line-number prefixes" in text
+    assert outcome == "failed" and "not found" in text and "Copy the exact text" in text
     outcome, text = use(toolbox, "edit_file", io=YES(), path="app.py", old="foo()", new="bar()")
     assert outcome == "failed" and "found 3 times" in text
     assert use(toolbox, "edit_file", io=YES(), path="app.py", old="", new="z")[0] == "failed"
@@ -255,5 +255,5 @@ def test_a_denied_call_cannot_be_asked_again_in_a_loop(policy, workspace):
                                 client=client, toolbox=toolbox, io=io))
     assert result.status == "done" and len(io.requests) == 1
     tool_results = [m["content"] for m in conv.messages if m["role"] == "tool"]
-    assert tool_results == ["User denied this action.", agent.RESULT_REPEAT]
+    assert tool_results[0].startswith("User denied this action.") and tool_results[1] == agent.RESULT_REPEAT
     assert_one_result_per_call(conv)

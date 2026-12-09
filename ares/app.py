@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -16,12 +17,12 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.widgets import Collapsible, Footer, Input, ListView, Static
 
-from . import agent, config, store, theme
+from . import agent, config, store, theme, voice, web
 from .approval import ApprovalScreen
 from .ollama import OllamaClient, OllamaError
 from .permissions import Approval, ApprovalRequest, Policy
-from .prompt import build_system_prompt, harness_note
-from .tools import build_toolbox
+from .prompt import build_system_prompt, harness_note, neutralise
+from .tools import UNTRUSTED, build_toolbox
 from .widgets import ModelItem, PromptInput, ReplyEntry
 
 BUSY = "ARES is mid-cycle. Press esc to interrupt."
@@ -84,6 +85,8 @@ class TranscriptIO:
             self._reply = ReplyEntry()
             self.app.entries.mount(self._reply)
         self._reply.write(text)
+        if self.app.voice_on:
+            self.app.transmitter.feed(text)
 
     def close_reply(self) -> None:
         if self._reply is None:
@@ -94,9 +97,13 @@ class TranscriptIO:
         else:
             self._reply.remove()
         self._reply = None
+        if self.app.voice_on:
+            self.app.transmitter.end_of_reply()
 
     def reply_rejected(self, reason: str) -> None:
         self.close_reply()
+        if self.app.voice_on:
+            self.app.transmitter.cut()  # a rejected reply is never spoken
         self.app.post(theme.muted_entry(f"not accepted — {reason}"))
 
     def tool_started(self, call: agent.ToolCall) -> None:
@@ -127,6 +134,7 @@ class AresApp(App):
         Binding("ctrl+p", "focus_prompt", "Prompt"),
         # Not ctrl+m: most terminals send the same byte for it as for Enter.
         Binding("ctrl+t", "focus_modules", "Modules"),
+        Binding("ctrl+r", "receive", "Voice"),
         Binding("ctrl+l", "clear_chat", "Clear"),
         Binding("escape", "interrupt", "Interrupt"),
         # priority: the focused Input would otherwise take ctrl+c as "copy".
@@ -149,10 +157,17 @@ class AresApp(App):
         self.busy = False
         self.closing = False
         self.io = TranscriptIO(self)
+        self.voice_on = False
         self.conv = self._new_conversation()
         self._pending_memory_delete: Optional[int] = None
         self._glyph = 0
         self._stats = ""
+        self.listening = False
+        self._receiver: Optional[voice.Receiver] = None
+        self._meter = ""
+        self.transmitter: Optional[voice.Transmitter] = None
+        self.installed: List[str] = []
+        self.capabilities: Dict[str, List[str]] = {}
 
     # --- layout ----------------------------------------------------------
 
@@ -161,7 +176,7 @@ class AresApp(App):
             with Vertical(id="sidebar"):
                 yield Static("ARES // GRID", id="logo")
                 yield ListView(id="model-list")
-                yield Static("ctrl+p prompt  ctrl+t modules  ctrl+l clear  esc interrupt",
+                yield Static("ctrl+p prompt  ctrl+t modules  ctrl+r voice  ctrl+l clear  esc interrupt",
                              id="help-text")
             with Vertical(id="main"):
                 yield Static(id="identity")
@@ -221,7 +236,10 @@ class AresApp(App):
                 today=time.strftime("%Y-%m-%d"), tools=tools,
                 web_search="web_search" in self.toolbox.names(),
             )
-        return agent.Conversation(system(False), system(True), store.Trace(self.paths))
+        conv = agent.Conversation(system(False), system(True), store.Trace(self.paths))
+        if self.voice_on:
+            conv.add(harness_note(voice.VOICE_ON_NOTE))
+        return conv
 
     def profile(self) -> Optional[config.Profile]:
         return self.profiles.get(self.active_model or "")
@@ -256,6 +274,8 @@ class AresApp(App):
             status, _, output = text.partition("\n")
             self.post(theme.outcome_entry(status.upper()))
             self._post_output(output)
+        elif outcome == "ran" and call.name == "web_search":
+            self._post_sources([line for line in text.splitlines() if line.startswith("http")])
         elif outcome == "ran":
             self._post_output(text)
         elif outcome == "failed":
@@ -305,7 +325,12 @@ class AresApp(App):
         self.refresh_activity()
 
     def refresh_activity(self) -> None:
-        if self.busy:
+        if self.listening:
+            line = Text.assemble(("● RECEIVING (mic on) ", theme.HOT), (self._meter, theme.HOT),
+                                 ("  ctrl+r to finish · esc to cancel", theme.MUTED))
+        elif self.voice_on and self.transmitter.speaking and not self.busy:
+            line = Text.assemble(("◂ TRANSMITTING ", theme.HOT), ("(esc to cut)", theme.MUTED))
+        elif self.busy:
             glyph = theme.ACTIVITY_GLYPHS[self._glyph % len(theme.ACTIVITY_GLYPHS)]
             line = Text.assemble((f"{glyph} processing… ", theme.HOT), ("(esc to interrupt)", theme.MUTED))
         else:
@@ -346,6 +371,16 @@ class AresApp(App):
                        "Start it with: ollama serve   then /rescan")
             return
         self.post(theme.boot_entry("SCAN", f"ollama at {self.client.base_url} … ok"))
+        try:
+            for name in models:
+                if name not in self.capabilities:
+                    self.capabilities[name] = await self.client.capabilities(name)
+        except (httpx.HTTPError, OllamaError) as exc:
+            self.fault(f"Ollama did not describe its modules: {exc}", "Try /rescan.")
+            return
+        self.installed = models
+        # Speech and embedding models are installed too, but they cannot hold a conversation.
+        models = [name for name in models if "completion" in self.capabilities[name]]
         if not models:
             self.fault("No modules installed.", "Pull one with: ollama pull " + config.RECOMMENDED_MODEL)
             return
@@ -356,7 +391,10 @@ class AresApp(App):
             self.active_model = models[0]
         self.model_list.index = models.index(self.active_model)
         self.post(theme.boot_entry("TRACK", f"modules found … {len(models)}"))
-        self.post(theme.boot_entry("CONNECT", f"permanence records … {len(self.state.memories)}"))
+        uplink = ("uplink online" if "web_search" in self.toolbox.names()
+                  else "UPLINK OFFLINE — set OLLAMA_API_KEY")
+        self.post(theme.boot_entry(
+            "CONNECT", f"permanence records … {len(self.state.memories)} · {uplink}"))
         await self._activate(self.active_model, previous=None)
         tools = ", ".join(self.toolbox.names()) or "none"
         self.post(theme.boot_entry(
@@ -373,7 +411,7 @@ class AresApp(App):
             await self.client.unload(previous)
         if model not in self.profiles:
             self.profiles[model] = config.PROFILES.get(model) or config.profile_from_capabilities(
-                await self.client.capabilities(model))
+                self.capabilities[model])
         # A model another client loaded keeps that client's context size.
         loaded = await self.client.loaded()
         if model in loaded and loaded[model] != config.NUM_CTX:
@@ -405,7 +443,8 @@ class AresApp(App):
 
     # --- turns -----------------------------------------------------------
 
-    def start_turn(self, text: str) -> bool:
+    def start_turn(self, text: str, shown: Optional[str] = None) -> bool:
+        """`shown` is what the transcript displays when it differs from what is sent."""
         if self.busy:
             self.system(BUSY)
             return False
@@ -413,12 +452,12 @@ class AresApp(App):
             self.fault("No module is active.", "Choose one on the left, or /rescan.")
             return False
         self.busy = True
-        self.run_turn(text)
+        self.run_turn(text, shown or text)
         return True
 
     @work(group="turn")
-    async def run_turn(self, text: str) -> None:
-        self.post(theme.user_entry(text))
+    async def run_turn(self, text: str, shown: str) -> None:
+        self.post(theme.user_entry(shown))
         self.io.reset_trace()
         self.trace_log.anchor()
         self._glyph_timer.resume()
@@ -438,6 +477,8 @@ class AresApp(App):
     def _finish_turn(self, result: Optional[agent.TurnResult]) -> None:
         self._glyph_timer.pause()
         self.io.close_reply()
+        if self.voice_on and (result is None or result.status != "done"):
+            self.transmitter.cut()
         if result is not None:
             self._report_exit(result)
             if result.returned_text and not self.prompt.value:
@@ -492,8 +533,57 @@ class AresApp(App):
         self.model_list.focus()
 
     def action_interrupt(self) -> None:
-        if self.busy:
+        """One key, in order: stop listening, else interrupt the turn, else stop speech."""
+        if self.listening:
+            self.workers.cancel_group(self, "receive")
+        elif self.busy:
             self.workers.cancel_group(self, "turn")
+        elif self.voice_on and self.transmitter.speaking:
+            self.transmitter.cut()
+            self.system("TRANSMISSION HALTED")
+
+    def action_receive(self) -> None:
+        if self.listening:
+            self._receiver.stop()
+            return
+        if not voice.HELPER.exists():
+            self.system(f"RECEIVING OFFLINE — build it: {voice.BUILD_HINT}")
+            return
+        self.listening = True
+        self.receive()
+
+    @work(exclusive=True, group="receive")
+    async def receive(self) -> None:
+        before = self.prompt.value
+        heard = voice.Heard()
+        self._receiver = voice.Receiver(config.SPEECH_LOCALE)
+        self._meter = ""
+        self.refresh_activity()
+        finished = False
+        try:
+            async for event in self._receiver.events():
+                kind = event["type"]
+                if kind == "level":
+                    self._meter = (self._meter + voice.level_bar(event["db"]))[-12:]
+                    self.refresh_activity()
+                elif kind in ("volatile", "final"):
+                    heard.apply(event)
+                    self.prompt.value = before + heard.text
+                    self.prompt.cursor_position = len(self.prompt.value)
+                elif kind == "error":
+                    self.fault(f"RECEIVING failed: {event['text']}",
+                               voice.MIC_FIX if event.get("code") == "mic" else "")
+                    return
+                elif kind == "done":
+                    finished = True
+        finally:
+            self.listening = False
+            self._receiver = None
+            if not self.closing:
+                if not finished:
+                    self.prompt.value = before  # cancelled or failed: leave the box as it was
+                self.refresh_activity()
+        self.system("HEARD — Enter to send" if heard.text.strip() else "Nothing was heard.")
 
     def action_clear_chat(self) -> None:
         if self.busy:
@@ -534,6 +624,8 @@ class AresApp(App):
     async def action_quit(self) -> None:
         self.closing = True
         self.workers.cancel_group(self, "turn")
+        if self.voice_on:
+            self.transmitter.sink.close()
         if self.active_model:
             try:
                 await self.client.unload(self.active_model)
@@ -574,8 +666,10 @@ class AresApp(App):
             self._command_tools()
         elif cmd == "copy":
             self._command_copy()
+        elif cmd == "voice":
+            self._command_voice(arg)
         elif cmd == "web":
-            self.system("UPLINK OFFLINE — web search is not built yet")
+            await self._command_web(arg)
         elif cmd in ("remember", "rem"):
             self._command_remember(arg)
         elif cmd in ("mem", "memory", "memories"):
@@ -592,6 +686,75 @@ class AresApp(App):
             self._command_system(arg)
         else:
             self.system(f"Unknown command: /{cmd}   (/help lists commands)")
+
+    async def _command_web(self, arg: str) -> None:
+        """Search, then answer from the results. Works for modules without tools too."""
+        key = os.environ.get("OLLAMA_API_KEY")
+        if not arg:
+            self.system("Usage: /web <query>")
+            return
+        if not key:
+            self.system("UPLINK OFFLINE — web search needs a key. Create one at ollama.com "
+                        "(Settings › Keys), then start ARES with OLLAMA_API_KEY set.")
+            return
+        if self.profile() is None:
+            self.fault("No module is active.", "Choose one on the left, or /rescan.")
+            return
+        # The query leaves this machine, so it is shown before it is sent.
+        self.post(theme.tool_entry("UPLINK", f'"{arg}" via {web.SEARCH_PROVIDER}'))
+        try:
+            results = await web.search(arg, key)
+        except web.WebError as error:
+            self.fault(f"UPLINK failed: {error}")
+            return
+        self._post_sources([result.url for result in results])
+        self.conv.seen_urls.update(result.url for result in results)
+        found = neutralise(web.format_results(results))
+        self.start_turn(f"{arg}\n\n{UNTRUSTED.format(source=web.SEARCH_PROVIDER)}\n{found}", shown=arg)
+
+    def _post_sources(self, urls: List[str]) -> None:
+        self.post(theme.outcome_entry(f"UPLINK ▸ {len(urls)} sources"))
+        if urls:
+            self.post(theme.muted_entry("\n".join(urls)))
+
+    def _command_voice(self, arg: str) -> None:
+        if arg == "on" and not self.voice_on:
+            if config.SPEECH_MODEL not in self.installed:
+                self.system(f"VOICE MODULE MISSING — run: ollama pull {config.SPEECH_MODEL}  then /rescan")
+                return
+            self.transmitter = voice.Transmitter(self.client, voice.make_sink())
+            self.voice_on = True
+            self.speak()
+            self.conv.add(harness_note(voice.VOICE_ON_NOTE))
+            profile = self.profile()
+            if profile is not None and self.think():
+                if profile.locked:
+                    self.system("This module cannot stop reasoning, so spoken replies will be slow.")
+                else:
+                    self.think_overrides[self.active_model] = False
+                    self.system("Reasoning switched off for spoken replies.")
+            self.system("ARES VOICE ONLINE — replies are spoken. /voice off to stop.")
+        elif arg == "off" and self.voice_on:
+            self._voice_off()
+            self.conv.add(harness_note(voice.VOICE_OFF_NOTE))
+            self.system("ARES VOICE OFFLINE")
+        elif arg not in ("on", "off"):
+            self.system("Usage: /voice on|off")
+        self.refresh_header()
+
+    def _voice_off(self) -> None:
+        self.voice_on = False
+        self.workers.cancel_group(self, "voice")
+        self.transmitter.cut()
+        self.transmitter.sink.close()
+
+    @work(exclusive=True, group="voice")
+    async def speak(self) -> None:
+        try:
+            await self.transmitter.run()
+        except (httpx.HTTPError, OllamaError) as exc:
+            self.fault(f"TRANSMIT failed: {exc}", "Spoken replies are now off.")
+            self._voice_off()
 
     def _command_copy(self) -> None:
         if not self.io.last_reply:

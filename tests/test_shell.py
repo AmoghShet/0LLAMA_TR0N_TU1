@@ -18,13 +18,13 @@ ASK = [
     "cat $'\\x2e\\x2e\\x2fx'", "grep -rl x .*", "ls *(e:'touch x':)", "find . -delete",
     "find -L . -name x", "find . -okdir rm {} ;", "rg foo", "file -f/etc/hosts",
     "git diff --output=x", "cat .env", "grep -r --file=/etc/passwd x .", "grep -rf /etc/passwd .",
-    "cat link", "python3 run.py", "git push", "git -c core.pager=less log", "ls /tmp", "date",
+    "cat link", "python3 run.py", "git push", "git branch -D main", "git branch new-name", "git -c core.pager=less log", "ls /tmp", "date",
     "ls -L .", "cat 'unterminated", "", "echo hi > out.txt", "sleep 1 & ls", "ls\nrm x",
 ]
 AUTO = [
     "ls -la", "git status", 'find . -name "*.py"', "grep -n foo src/app.py", "git log --oneline -5",
     "df -h", "wc -l src/app.py", "git show HEAD~2", "pwd", "du -sh .", "head -n 3 src/app.py",
-    "git diff src/app.py", "which git", "stat src/app.py", "tail -5 src/app.py",
+    "git diff src/app.py", "which git", "df -h /", "git branch --show-current", "git branch", "git rev-parse --abbrev-ref HEAD", "stat src/app.py", "tail -5 src/app.py",
 ]
 
 

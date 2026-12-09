@@ -84,3 +84,30 @@ def test_three_read_tasks(workspace, ares_home, tmp_path):
             await client.unload(MODEL)
             await client.aclose()
     run(body())
+
+
+def test_speech_endpoint_beside_the_chat_model(workspace):
+    """Audio is checked numerically. Nothing is played."""
+    import numpy as np
+
+    from ares import voice
+
+    async def body():
+        client = OllamaClient()
+        try:
+            await turn(new_conversation(workspace), client, "Say: online.")
+            pcm = await client.speech("Program ARES online. Awaiting directive.")
+            loaded = await client.loaded()
+            samples = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
+            shaped = voice.EFFECTS[config.VOICE_FX](samples)
+            seconds = len(samples) / config.SPEECH_SAMPLE_RATE
+            rms = float(np.sqrt(np.mean(shaped ** 2)))
+            print(f"\nLIVE-SPEECH {seconds:.1f} s of audio, rms {rms:.3f}, peak "
+                  f"{float(np.max(np.abs(shaped))):.3f}, loaded {sorted(loaded)}")
+            assert 1.0 < seconds < 15 and rms > 0.01 and float(np.max(np.abs(shaped))) <= 1.0
+            assert MODEL in loaded and config.SPEECH_MODEL in loaded
+        finally:
+            await client.unload(MODEL)
+            await client.unload(config.SPEECH_MODEL)
+            await client.aclose()
+    run(body())

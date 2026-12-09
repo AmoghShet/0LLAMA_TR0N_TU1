@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 from . import config
 from .prompt import harness_note
+from .web import urls_in
 
 MASK_TEXT = "[output of {tool} removed to save context; call again if needed]"
 MASK_MIN_CHARS = 200
@@ -194,6 +195,7 @@ async def run_turn(
     turn = _Turn()
     first_index = len(conv.messages)
     conv.add({"role": "user", "content": text})
+    conv.seen_urls.update(urls_in(text))
     schemas = toolbox.schemas() if tools_enabled else []
     names = toolbox.names() if tools_enabled else []
     status, detail = "error", ""

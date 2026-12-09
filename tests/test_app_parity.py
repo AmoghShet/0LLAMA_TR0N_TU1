@@ -317,9 +317,9 @@ def test_tool_step_appears_in_transcript_and_trace(fake, ares_home, workspace):
             await idle(app, pilot)
             text = transcript(app)
             assert f"SCAN ▸ {workspace / 'notes.txt'}" in text
-            assert "1| alpha\n2| beta\n[end of file]" in text and "◢ ARES  It has two lines." in text
+            assert "alpha\nbeta\n[lines 1-2; end of file]" in text and "◢ ARES  It has two lines." in text
             assert roles(app) == ["user", "assistant", "tool", "assistant"]
-            assert app.conv.messages[2]["content"] == "1| alpha\n2| beta\n[end of file]"
+            assert app.conv.messages[2]["content"] == "alpha\nbeta\n[lines 1-2; end of file]"
             sent = fake.requests[0]
             assert [t["function"]["name"] for t in sent["tools"]][0] == "read_file"
             assert "Tools:" in sent["messages"][0]["content"]
