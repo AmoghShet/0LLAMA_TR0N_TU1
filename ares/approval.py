@@ -29,22 +29,27 @@ class ApprovalScreen(ModalScreen[Approval]):
 
     def compose(self) -> ComposeResult:
         request = self.request
+        # Newlines are marked, so a command cannot push its second half out of sight unnoticed.
+        target = theme.visible(request.target).replace("\n", " ⏎\n")
         with Vertical(id="approval"):
-            yield Static(Text(f"PERMISSION NEEDED: {request.action}", style=f"bold {theme.AMBER}"))
-            if request.warning:
-                yield Static(Text(request.warning, style=f"bold {theme.AMBER}"))
-            yield Static(Text(theme.visible(request.target), style=theme.BODY), id="approval-target")
-            if request.cwd:
-                yield Static(Text(f"in {theme.visible(request.cwd)}", style=theme.MUTED))
-            if request.diff:
-                with VerticalScroll(id="approval-diff"):
-                    yield Static(theme.diff_text(request.diff))
+            with VerticalScroll(id="approval-body"):
+                yield Static(Text(f"PERMISSION NEEDED: {request.action}", style=f"bold {theme.AMBER}"))
+                if request.warning:
+                    yield Static(Text(request.warning, style=f"bold {theme.AMBER}"))
+                yield Static(Text(target, style=theme.BODY), id="approval-target")
+                if request.cwd:
+                    yield Static(Text(f"in {theme.visible(request.cwd)}", style=theme.MUTED))
+                if request.diff:
+                    yield Static(theme.diff_text(request.diff), id="approval-diff")
+            # Outside the scrolling part: the choices and the input are always on screen.
             yield Static(Text(self._choices(), style=theme.MUTED), id="approval-choices")
             yield Input(id="approval-input", disabled=True)
             yield Static(id="approval-feedback")
 
     def on_mount(self) -> None:
         self.query_one("#approval", Vertical).border_title = Content("USER AUTHORIZATION")
+        body = self.query_one("#approval-body", VerticalScroll)
+        body.styles.max_height = max(3, int(self.app.size.height * 0.9) - 11)
         # Keys already in flight when the screen appears must not answer it.
         self.set_timer(INPUT_LOCK_SECONDS, self._unlock)
 

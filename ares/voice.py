@@ -227,6 +227,7 @@ class Transmitter:
         self._effect = EFFECTS[config.VOICE_FX]
         self._queue: asyncio.Queue = asyncio.Queue()
         self._sentences = Sentences()
+        self._generation = 0
 
     def feed(self, fragment: str) -> None:
         for sentence in self._sentences.feed(fragment):
@@ -237,7 +238,8 @@ class Transmitter:
             self._queue.put_nowait(sentence)
 
     def cut(self) -> None:
-        """Silence now: drop what is queued and what is already rendered."""
+        """Silence now: drop what is queued, what is rendered, and what is being rendered."""
+        self._generation += 1
         self._sentences = Sentences()
         while not self._queue.empty():
             self._queue.get_nowait()
@@ -250,6 +252,9 @@ class Transmitter:
     async def run(self) -> None:
         while True:
             sentence = await self._queue.get()
+            generation = self._generation
             pcm = await self.client.speech(sentence)
+            if generation != self._generation:
+                continue  # cut while this sentence was being synthesised
             samples = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
             self.sink.write(self._effect(samples))

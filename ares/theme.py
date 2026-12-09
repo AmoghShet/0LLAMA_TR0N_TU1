@@ -263,16 +263,15 @@ ApprovalScreen {{ align: center middle; background: {BG} 60%; }}
     padding: 1 2;
 }}
 #approval > Static {{ height: auto; }}
-#approval-target {{ margin-top: 1; }}
-#approval-diff {{
+#approval-body {{
     height: auto;
-    max-height: 16;
-    margin: 1 0;
-    border: solid {FRAME};
-    scrollbar-color: {FRAME};
+    scrollbar-color: {AMBER};
     scrollbar-background: {BG};
     scrollbar-size-vertical: 1;
 }}
+#approval-body > Static {{ height: auto; }}
+#approval-target {{ margin-top: 1; }}
+#approval-diff {{ margin-top: 1; }}
 #approval-choices {{ margin-top: 1; }}
 #approval-input {{
     border: solid {AMBER};

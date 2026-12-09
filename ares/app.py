@@ -168,6 +168,7 @@ class AresApp(App):
         self.transmitter: Optional[voice.Transmitter] = None
         self.installed: List[str] = []
         self.capabilities: Dict[str, List[str]] = {}
+        self._trace_choice: Optional[bool] = None  # None = follow the module and the width
 
     # --- layout ----------------------------------------------------------
 
@@ -202,7 +203,8 @@ class AresApp(App):
         self.identity = self.query_one("#identity", Static)
         self.activity = self.query_one("#activity", Static)
         self.model_list = self.query_one("#model-list", ListView)
-        self.query_one("#sidebar", Vertical).border_title = "MODULES"
+        self.sidebar = self.query_one("#sidebar", Vertical)
+        self.sidebar.border_title = "MODULES"
         self.chat_log.border_title = "SESSION"
         self.trace_log.border_title = "TRACE"
         self.chat_log.anchor()
@@ -307,7 +309,18 @@ class AresApp(App):
 
     # --- header ----------------------------------------------------------
 
+    def fit_panes(self) -> None:
+        """Give the transcript the room: side panes go when the window is narrow.
+
+        TRACE shows by default only for a module that reasons; /trace overrides that.
+        """
+        width = self.size.width
+        self.sidebar.display = width >= 90
+        wanted = bool(self.think()) if self._trace_choice is None else self._trace_choice
+        self.trace_log.display = wanted and width >= 100
+
     def refresh_header(self) -> None:
+        self.fit_panes()
         module = self.active_model or "— none —"
         profile = self.profile()
         tools = think = ""
@@ -371,16 +384,17 @@ class AresApp(App):
                        "Start it with: ollama serve   then /rescan")
             return
         self.post(theme.boot_entry("SCAN", f"ollama at {self.client.base_url} … ok"))
-        try:
-            for name in models:
-                if name not in self.capabilities:
-                    self.capabilities[name] = await self.client.capabilities(name)
-        except (httpx.HTTPError, OllamaError) as exc:
-            self.fault(f"Ollama did not describe its modules: {exc}", "Try /rescan.")
-            return
+        for name in models:
+            if name in self.capabilities:
+                continue
+            try:
+                self.capabilities[name] = await self.client.capabilities(name)
+            except (httpx.HTTPError, OllamaError) as exc:
+                # One module Ollama cannot describe must not hide the others.
+                self.fault(f"Ollama could not describe {name}: {exc}", "It is left out. /rescan retries.")
         self.installed = models
         # Speech and embedding models are installed too, but they cannot hold a conversation.
-        models = [name for name in models if "completion" in self.capabilities[name]]
+        models = [name for name in models if "completion" in self.capabilities.get(name, [])]
         if not models:
             self.fault("No modules installed.", "Pull one with: ollama pull " + config.RECOMMENDED_MODEL)
             return
@@ -395,11 +409,17 @@ class AresApp(App):
                   else "UPLINK OFFLINE — set OLLAMA_API_KEY")
         self.post(theme.boot_entry(
             "CONNECT", f"permanence records … {len(self.state.memories)} · {uplink}"))
-        await self._activate(self.active_model, previous=None)
+        try:
+            await self._activate(self.active_model, previous=None)
+        except (httpx.HTTPError, OllamaError) as exc:
+            self.fault(f"Could not prepare {self.active_model}: {exc}", "/rescan retries.")
+            return
         tools = ", ".join(self.toolbox.names()) or "none"
         self.post(theme.boot_entry(
             "POPULATE", f"module {self.active_model} · sector "
             f"{self._short_path(self.workspace)} · tools: {tools}"))
+        if not self.policy.write_tools:
+            self.system("write and execute tools offline — start ARES from a project folder")
         profile = self.profile()
         if profile and not profile.tools and config.RECOMMENDED_MODEL in models:
             self.system(f"This module cannot use tools. Recommended: /switch model "
@@ -443,20 +463,52 @@ class AresApp(App):
 
     # --- turns -----------------------------------------------------------
 
-    def start_turn(self, text: str, shown: Optional[str] = None) -> bool:
-        """`shown` is what the transcript displays when it differs from what is sent."""
+    def can_start(self) -> bool:
         if self.busy:
             self.system(BUSY)
             return False
         if self.profile() is None:
             self.fault("No module is active.", "Choose one on the left, or /rescan.")
             return False
+        return True
+
+    def start_turn(self, text: str) -> bool:
+        if not self.can_start():
+            return False
         self.busy = True
-        self.run_turn(text, shown or text)
+        self.run_turn(text)
         return True
 
     @work(group="turn")
-    async def run_turn(self, text: str, shown: str) -> None:
+    async def run_turn(self, text: str) -> None:
+        await self._turn(text, shown=text)
+
+    @work(group="turn")
+    async def run_web_turn(self, query: str, key: str) -> None:
+        """Search, then answer from the results. A worker, so the app stays live meanwhile."""
+        self._glyph_timer.resume()
+        self.refresh_activity()
+        # The query leaves this machine, so it is shown before it is sent.
+        self.post(theme.tool_entry("UPLINK", f'"{query}" via {web.SEARCH_PROVIDER}'))
+        try:
+            results = await web.search(query, key)
+        except web.WebError as error:
+            self.busy = False
+            self._glyph_timer.pause()
+            self.fault(f"UPLINK failed: {error}")
+            self.refresh_activity()
+            return
+        except BaseException:
+            self.busy = False
+            raise
+        self._post_sources([result.url for result in results])
+        self.conv.seen_urls.update(result.url for result in results)
+        found = neutralise(web.format_results(results))
+        await self._turn(f"{query}\n\n{UNTRUSTED.format(source=web.SEARCH_PROVIDER)}\n{found}",
+                         shown=query)
+
+    async def _turn(self, text: str, shown: str) -> None:
+        """`shown` is what the user typed; `text` may carry search results after it."""
         self.post(theme.user_entry(shown))
         self.io.reset_trace()
         self.trace_log.anchor()
@@ -466,7 +518,7 @@ class AresApp(App):
             await agent.run_turn(
                 self.conv, text, model=self.active_model, think=self.think(),
                 tools_enabled=self.tools_enabled(), client=self.client,
-                toolbox=self.toolbox, io=self.io,
+                toolbox=self.toolbox, io=self.io, typed=shown,
             )
         finally:
             self.busy = False
@@ -583,7 +635,10 @@ class AresApp(App):
                 if not finished:
                     self.prompt.value = before  # cancelled or failed: leave the box as it was
                 self.refresh_activity()
-        self.system("HEARD — Enter to send" if heard.text.strip() else "Nothing was heard.")
+        if finished:
+            self.system("HEARD — Enter to send" if heard.text.strip() else "Nothing was heard.")
+        else:
+            self.fault("RECEIVING stopped unexpectedly.", "Press ctrl+r to try again.")
 
     def action_clear_chat(self) -> None:
         if self.busy:
@@ -660,8 +715,12 @@ class AresApp(App):
         elif cmd == "think":
             self._command_think(arg)
         elif cmd == "trace":
-            self.trace_log.display = not self.trace_log.display
-            self.system("TRACE HIDDEN" if not self.trace_log.display else "TRACE VISIBLE")
+            self._trace_choice = not self.trace_log.display
+            self.fit_panes()
+            if self._trace_choice and not self.trace_log.display:
+                self.system("TRACE needs a window at least 100 columns wide.")
+            else:
+                self.system("TRACE VISIBLE" if self.trace_log.display else "TRACE HIDDEN")
         elif cmd == "tools":
             self._command_tools()
         elif cmd == "copy":
@@ -697,20 +756,9 @@ class AresApp(App):
             self.system("UPLINK OFFLINE — web search needs a key. Create one at ollama.com "
                         "(Settings › Keys), then start ARES with OLLAMA_API_KEY set.")
             return
-        if self.profile() is None:
-            self.fault("No module is active.", "Choose one on the left, or /rescan.")
-            return
-        # The query leaves this machine, so it is shown before it is sent.
-        self.post(theme.tool_entry("UPLINK", f'"{arg}" via {web.SEARCH_PROVIDER}'))
-        try:
-            results = await web.search(arg, key)
-        except web.WebError as error:
-            self.fault(f"UPLINK failed: {error}")
-            return
-        self._post_sources([result.url for result in results])
-        self.conv.seen_urls.update(result.url for result in results)
-        found = neutralise(web.format_results(results))
-        self.start_turn(f"{arg}\n\n{UNTRUSTED.format(source=web.SEARCH_PROVIDER)}\n{found}", shown=arg)
+        if self.can_start():
+            self.busy = True
+            self.run_web_turn(arg, key)
 
     def _post_sources(self, urls: List[str]) -> None:
         self.post(theme.outcome_entry(f"UPLINK ▸ {len(urls)} sources"))

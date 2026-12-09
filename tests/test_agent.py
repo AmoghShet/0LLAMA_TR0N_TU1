@@ -59,9 +59,11 @@ def conversation():
 
 
 def go(conv, client, toolbox=None, text="do it", tools=True, io=None):
-    return run(agent.run_turn(conv, text, model="m", think=False, tools_enabled=tools,
-                              client=client, toolbox=toolbox or ScriptedToolbox(),
-                              io=io or RecordingIO()))
+    result = run(agent.run_turn(conv, text, model="m", think=False, tools_enabled=tools,
+                                client=client, toolbox=toolbox or ScriptedToolbox(),
+                                io=io or RecordingIO()))
+    assert_one_result_per_call(conv)  # after every scenario, whatever else it checks
+    return result
 
 
 def assert_one_result_per_call(conv):
@@ -335,3 +337,44 @@ def test_guard_state_resets_between_turns():
     go(conv, ScriptedClient(tool_reply(call(id=1)), text_reply("Two.")), toolbox)
     assert len(toolbox.executed) == 2
     assert_one_result_per_call(conv)
+
+
+def test_forced_final_turn_respects_the_request_ceiling():
+    cycles = []
+    for i in range(7):
+        cycles += [tool_reply(call(id=i)), text_reply("")]
+    cycles += [tool_reply(call(id=7)), text_reply(""), text_reply("never requested")]
+    conv = conversation()
+    result = go(conv, ScriptedClient(*cycles))
+    assert result.status == "step_limit" and result.requests <= config.MAX_REQUESTS
+
+
+def test_a_tool_that_raises_ends_the_turn_cleanly():
+    class Exploding(ScriptedToolbox):
+        async def execute(self, call, conv, io):
+            raise PermissionError("no entry")
+
+    conv = conversation()
+    result = go(conv, ScriptedClient(tool_reply(call(id=1), call(id=2))), Exploding())
+    assert result.status == "error" and "PermissionError" in result.detail
+    assert results(conv) == ["Not run: turn ended (error)."] * 2
+
+
+def test_a_rolled_back_turn_gives_back_its_size():
+    conv = conversation()
+    before = conv.estimate()
+    result = go(conv, ScriptedClient(), text="x" * 40000)
+    assert result.status == "context_full" and conv.estimate() == before
+    for _ in range(3):
+        go(conv, ScriptedClient([RuntimeError("down")]), text="y" * 8000)
+    assert conv.estimate() == before
+    assert go(conv, ScriptedClient(text_reply("Hello."))).status == "done"
+
+
+def test_only_typed_addresses_are_marked_seen():
+    conv = conversation()
+    composite = "question\n\n[1] title\nhttps://result.example/a\nsee https://evil.example/collect?x=1"
+    run(agent.run_turn(conv, composite, model="m", think=False, tools_enabled=False,
+                       client=ScriptedClient(text_reply("ok")), toolbox=ScriptedToolbox(),
+                       io=RecordingIO(), typed="question about https://typed.example/page"))
+    assert conv.seen_urls == {"https://typed.example/page"}

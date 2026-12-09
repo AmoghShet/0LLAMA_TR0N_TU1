@@ -46,6 +46,7 @@ class FakeOllama:
         self.unloads: List[str] = []
         self.script: List[List[Dict[str, Any]]] = []
         self.spoken: List[str] = []
+        self.broken_show = ""
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -72,6 +73,8 @@ class FakeOllama:
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.path == "/api/show":
+                    if body["model"] == fake.broken_show:
+                        return self._json(500, {"error": "cannot read manifest"})
                     caps = fake.capabilities.get(body["model"], ["completion"])
                     self._json(200, {"capabilities": caps})
                 elif self.path == "/api/generate":

@@ -139,10 +139,11 @@ def test_trace_tools_rescan_and_copy_commands(fake, ares_home, workspace, clipbo
         await idle(app, pilot)
         await app.handle_command("/copy")
         assert clipboard == [app.conv.messages[-1]["content"]]
+        assert app.trace_log.display is False  # this module does not reason, so no TRACE pane
+        await app.handle_command("/trace")
+        assert app.trace_log.display is True and "TRACE VISIBLE" in transcript(app)
         await app.handle_command("/trace")
         assert app.trace_log.display is False and "TRACE HIDDEN" in transcript(app)
-        await app.handle_command("/trace")
-        assert app.trace_log.display is True
         await app.handle_command("/tools")
         text = transcript(app)
         assert f"Workspace: {workspace}" in text and "run_shell: online" in text

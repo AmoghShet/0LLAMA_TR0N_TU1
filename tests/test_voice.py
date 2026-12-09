@@ -288,3 +288,39 @@ def test_escape_cuts_speech_and_failed_turns_are_not_spoken(fake, ares_home, wor
         await pilot.pause(0.3)
         assert len(fake.spoken) == spoken_before and not app.transmitter.speaking
     scenario(fake, ares_home, workspace, steps, [text_reply("One sentence. Another sentence.")])
+
+
+def test_cut_drops_the_sentence_still_being_synthesised(sink):
+    import asyncio
+
+    class SlowClient:
+        async def speech(self, text):
+            await asyncio.sleep(0.2)
+            return (b"\x10\x20" * 2400)
+
+    async def body():
+        transmitter = voice.Transmitter(SlowClient(), sink)
+        worker = asyncio.ensure_future(transmitter.run())
+        transmitter.feed("First sentence. Second sentence. ")
+        await asyncio.sleep(0.05)   # the first request is in flight
+        transmitter.cut()
+        await asyncio.sleep(0.4)
+        assert sink.written == [] and not transmitter.speaking
+        transmitter.feed("After the cut. ")
+        await asyncio.sleep(0.4)
+        assert len(sink.written) == 1
+        worker.cancel()
+    run(body())
+
+
+def test_a_reply_that_fails_midway_is_cut_off(fake, ares_home, workspace, sink):
+    with_speech_model(fake)
+
+    async def steps(app, pilot):
+        await app.handle_command("/voice on")
+        await submit(app, pilot, "MIDERR report")
+        await idle(app, pilot)
+        await pilot.pause(0.3)
+        assert "requires more system memory" in transcript(app)
+        assert sink.cleared >= 1 and not app.transmitter.speaking
+    scenario(fake, ares_home, workspace, steps)

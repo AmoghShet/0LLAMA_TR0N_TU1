@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from . import config, store
@@ -14,10 +15,14 @@ def main() -> None:
     parser.add_argument("--model", default=None, help="module to start with")
     args = parser.parse_args()
     workspace = Path(args.workspace).expanduser().resolve(strict=True)
-    AresApp(
-        paths=store.Paths.from_environment(), base_url=args.base_url,
-        workspace=workspace, model=args.model,
-    ).run()
+    try:
+        app = AresApp(
+            paths=store.Paths.from_environment(), base_url=args.base_url,
+            workspace=workspace, model=args.model,
+        )
+    except store.StateError as error:
+        sys.exit(f"ARES cannot start: {error}")
+    app.run()
 
 
 if __name__ == "__main__":

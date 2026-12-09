@@ -55,12 +55,15 @@ async def search(query: str, key: str) -> List[Result]:
         raise WebError("the search service is rate-limiting. Wait before searching again.")
     if resp.is_error:
         raise WebError(f"the search service returned HTTP {resp.status_code}.")
-    results = resp.json().get("results") or []
-    return [
-        Result(str(r.get("title") or ""), str(r.get("url") or ""),
-               " ".join(str(r.get("content") or "").split())[:SNIPPET_CHARS])
-        for r in results[:5] if r.get("url")
-    ]
+    try:
+        results = resp.json().get("results") or []
+        return [
+            Result(str(r.get("title") or ""), str(r.get("url") or ""),
+                   " ".join(str(r.get("content") or "").split())[:SNIPPET_CHARS])
+            for r in results[:5] if r.get("url")
+        ]
+    except (ValueError, AttributeError, TypeError):
+        raise WebError("the search service sent a reply that could not be read.") from None
 
 
 def format_results(results: List[Result]) -> str:
@@ -72,9 +75,9 @@ def format_results(results: List[Result]) -> str:
 # --- fetch -------------------------------------------------------------------
 
 def _private(address: str) -> bool:
+    """Anything that is not a public internet address (this also covers carrier-grade NAT)."""
     ip = ipaddress.ip_address(address)
-    return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-            or ip.is_multicast or ip.is_unspecified)
+    return not ip.is_global or ip.is_multicast
 
 
 async def resolve(host: str) -> List[str]:
@@ -84,10 +87,13 @@ async def resolve(host: str) -> List[str]:
 
 def local_name(url: str) -> Optional[str]:
     """Why this address may not be fetched, judged from its text alone; None if it may."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return "that is not a valid web address."
     if parts.scheme not in ("http", "https"):
         return "only http and https addresses can be fetched."
-    host = (parts.hostname or "").lower()
     if not host:
         return "that is not a complete web address."
     if host == "localhost" or host.endswith((".local", ".localhost", ".internal")):
@@ -107,7 +113,7 @@ async def _check_hop(url: str) -> None:
     host = urlsplit(url).hostname or ""
     try:
         addresses = await resolve(host)
-    except OSError:
+    except (OSError, UnicodeError):
         raise WebError("that host name could not be found.") from None
     if any(_private(address) for address in addresses):
         raise WebError("that address is on this machine or the local network, which is off limits.")
@@ -196,7 +202,7 @@ async def fetch(url: str) -> str:
         text = await asyncio.wait_for(_download(url), FETCH_DEADLINE_SECONDS)
     except asyncio.TimeoutError:
         raise WebError(f"the page took longer than {FETCH_DEADLINE_SECONDS:g} s.") from None
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError, ValueError) as exc:
         raise WebError(f"the page could not be fetched ({type(exc).__name__}).") from None
     if not text:
         raise WebError("no readable text; the page is probably JavaScript-rendered.")

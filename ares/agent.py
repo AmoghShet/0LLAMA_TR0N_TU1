@@ -121,6 +121,12 @@ class Conversation:
     def estimate(self) -> int:
         return self._base_tokens + self._pending_chars // 4
 
+    def size_state(self) -> Tuple[int, int]:
+        return self._base_tokens, self._pending_chars
+
+    def restore_size(self, state: Tuple[int, int]) -> None:
+        self._base_tokens, self._pending_chars = state
+
     def record_usage(self, usage: Usage) -> None:
         self.last_usage = usage
         self._base_tokens = usage.prompt_tokens + usage.eval_tokens
@@ -190,12 +196,16 @@ async def run_turn(
     client: Any,
     toolbox: Toolbox,
     io: Any,
+    typed: Optional[str] = None,
 ) -> TurnResult:
+    """`typed` is what the user actually typed, when `text` also carries other material."""
     started = time.monotonic()
     turn = _Turn()
     first_index = len(conv.messages)
+    size_before = conv.size_state()
     conv.add({"role": "user", "content": text})
-    conv.seen_urls.update(urls_in(text))
+    # Only addresses the user typed count as seen; text added around them does not.
+    conv.seen_urls.update(urls_in(text if typed is None else typed))
     schemas = toolbox.schemas() if tools_enabled else []
     names = toolbox.names() if tools_enabled else []
     status, detail = "error", ""
@@ -212,6 +222,9 @@ async def run_turn(
             turn.produced = True
         _close_pending(conv, turn, RESULT_INTERRUPTED)
         raise
+    except Exception as exc:  # noqa: BLE001 - whatever broke, the history must stay well-formed
+        status, detail = "error", f"{type(exc).__name__}: {exc}"
+        _close_pending(conv, turn, "Not run: turn ended (error).")
     finally:
         result = TurnResult(
             status=status, detail=detail, produced=turn.produced, requests=turn.requests,
@@ -221,7 +234,8 @@ async def run_turn(
         if not turn.produced:
             # Nothing came back: drop the prompt so the next turn does not resend it.
             del conv.messages[first_index:]
-            result.returned_text = text
+            conv.restore_size(size_before)
+            result.returned_text = text if typed is None else typed
         conv.trace.write(
             "exit", status=status, detail=detail, requests=turn.requests, calls=turn.calls,
             produced=turn.produced,
@@ -282,6 +296,8 @@ async def _loop(conv: Conversation, turn: _Turn, *, model: str, think: Optional[
             if exit_:
                 return exit_
             if turn.calls >= config.MAX_STEPS:
+                if turn.requests >= config.MAX_REQUESTS:
+                    return "step_limit", "request ceiling reached"
                 return await _forced_final(conv, turn, request)
             continue
 

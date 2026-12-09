@@ -26,13 +26,18 @@ GIT_READ_ONLY = {"status", "log", "diff", "show", "rev-parse", "branch"}
 GIT_BRANCH_LISTING = {"--show-current", "-a", "-r", "-v", "-vv", "--list", "-l", "--all"}
 FIND_PATTERN_OPTIONS = {"-name", "-iname", "-path", "-ipath", "-regex", "-iregex"}
 FORBIDDEN_OPTIONS = {
-    "*": {"-L", "-H", "-S"},
     "find": {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0",
-             "-fprintf", "-fls", "-f"},
-    "git": {"--output", "--ext-diff", "--textconv"},
-    "grep": {"--file"},
+             "-fprintf", "-fls", "-f", "-follow"},
+    "git": {"--output", "--ext-diff", "--textconv", "--show-signature"},
+    # A pattern given through an option would leave the next word unchecked as "the pattern".
+    "grep": {"--file", "--regexp", "--dereference-recursive"},
 }
-GIT_HARDENING = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+# Single-letter flags that make a command follow symlinks, or (grep) take its pattern or a
+# pattern file from an option. They are refused wherever they sit in a cluster like -rS.
+FORBIDDEN_FLAGS = {"find": "LH", "ls": "LH", "du": "LH", "stat": "L", "grep": "Sfe",
+                   "cat": "", "head": "", "tail": "", "wc": ""}
+GIT_HARDENING = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                 "-c", "gpg.program=/usr/bin/false", "-c", "log.showSignature=false"]
 GIT_DIFF_HARDENING = ["--no-ext-diff", "--no-textconv"]
 
 
@@ -68,6 +73,7 @@ class Policy:
         self.write_tools = not _within(Path.home().resolve(), workspace)
 
     def resolve(self, raw: str) -> Path:
+        """Raises OSError, RuntimeError or ValueError for a path that cannot be resolved."""
         path = Path(raw).expanduser()
         if not path.is_absolute():
             path = self.workspace / path
@@ -87,6 +93,13 @@ class Policy:
     def credential(self, path: Path) -> bool:
         name = path.name.casefold()
         return any(fnmatch.fnmatchcase(name, pattern) for pattern in CREDENTIAL_PATTERNS)
+
+    def mentions_credentials(self, command: str) -> bool:
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            return False
+        return any(self.credential(Path(word)) for word in words)
 
     def auto_shell(self, command: str) -> Optional[List[str]]:
         """The argument list to execute without a shell, or None if the command must be asked."""
@@ -110,18 +123,24 @@ class Policy:
         else:
             return None
 
-        forbidden = FORBIDDEN_OPTIONS["*"] | FORBIDDEN_OPTIONS.get(program, set())
+        forbidden = FORBIDDEN_OPTIONS.get(program, set())
+        flags = FORBIDDEN_FLAGS.get(program, "")
+        recursive_grep = False
         pattern_next = False
         grep_pattern_seen = False
         for word in arguments:
             is_pattern, pattern_next = pattern_next, False
+            if "%G" in word:
+                return None  # git signature formats run the configured gpg program
             if word.startswith("-") and not is_pattern:
                 option, _, value = word.partition("=")
                 if option in forbidden:
                     return None
-                # A pattern file would be read and echoed back: -f, also inside a cluster like -rf.
-                if program == "grep" and not word.startswith("--") and "f" in word[1:]:
-                    return None
+                if not word.startswith("--"):
+                    if any(flag in word[1:] for flag in flags):
+                        return None
+                    recursive_grep |= program == "grep" and any(f in word[1:] for f in "rR")
+                recursive_grep |= program == "grep" and option == "--recursive"
                 if program == "find" and option in FIND_PATTERN_OPTIONS:
                     pattern_next = True
                 if not value:
@@ -136,10 +155,19 @@ class Policy:
                 return None
             if program == "df":
                 continue  # df reports on file systems; its arguments are not files to read
-            path = self.resolve(word)
+            if program == "git" and ":" in word:
+                word = word.split(":", 1)[1] or "."  # HEAD:path names a file in a revision
+            try:
+                path = self.resolve(word)
+            except (OSError, RuntimeError, ValueError):
+                return None
             if not self.inside(path) or self.credential(path):
                 return None
 
+        if recursive_grep:
+            # A recursive search would otherwise print credential files it walks past.
+            words = [words[0], *(f"--exclude={pattern}" for pattern in CREDENTIAL_PATTERNS),
+                     *words[1:]]
         if program == "git":
             extra = GIT_DIFF_HARDENING if words[1] in ("log", "diff", "show") else []
             return ["git", *GIT_HARDENING, words[1], *extra, *arguments]

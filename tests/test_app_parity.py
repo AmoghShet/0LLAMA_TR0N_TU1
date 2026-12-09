@@ -204,10 +204,11 @@ def test_streaming_stays_fast_behind_a_long_transcript(fake, ares_home, workspac
 
 def test_state_file_rules(fake, ares_home, workspace):
     state_file = ares_home / ".tron_ares_state.json"
-    state_file.write_text("{ not json")
-    with pytest.raises(json.JSONDecodeError):
-        make_app(fake.url, ares_home, workspace)
-    assert state_file.read_text() == "{ not json"
+    for damaged in ("{ not json", '{"ares_memory": ["kept"]}', "[]"):
+        state_file.write_text(damaged)
+        with pytest.raises(store.StateError, match="will not overwrite it"):
+            make_app(fake.url, ares_home, workspace)
+        assert state_file.read_text() == damaged
     state_file.unlink()
 
     async def body():

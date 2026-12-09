@@ -5,8 +5,10 @@ import asyncio
 import difflib
 import os
 import signal
+import json
 import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -121,7 +123,7 @@ class Toolbox:
                     return f"{name} failed: the argument {key} is missing. Call it again with {key}."
                 continue
             value = args[key]
-            if param.kind is int and isinstance(value, str) and value.isdigit():
+            if param.kind is int and isinstance(value, str) and value.isascii() and value.isdigit():
                 value = args[key] = int(value)
             if not isinstance(value, param.kind) or isinstance(value, bool):
                 wanted = "a whole number" if param.kind is int else "text"
@@ -138,14 +140,18 @@ class Toolbox:
 
     def display(self, call: Any) -> Text:
         tool = self._tools[call.name]
-        return theme.tool_entry(tool.label, tool.target(call.args))
+        try:
+            target = tool.target(call.args)
+        except Exception:  # noqa: BLE001 - a target that cannot be resolved is shown as given
+            target = json.dumps(call.args, ensure_ascii=False)
+        return theme.tool_entry(tool.label, target)
 
     async def execute(self, call: Any, conv: Any, io: Any) -> Tuple[str, str]:
         tool = self._tools[call.name]
         try:
             prepared = tool.prepare(call.args, conv)
             if prepared.kind == "refuse":
-                return "refused", f"{call.name} failed: {prepared.text}"
+                return "refused", neutralise(f"{call.name} failed: {prepared.text}")
             if prepared.kind == "ask" and call.key not in self._grants:
                 approval = await io.approve(prepared.request)
                 if approval.decision == "halt":
@@ -157,7 +163,10 @@ class Toolbox:
                     self._grants.add(call.key)
             text = await prepared.run()
         except ToolFailure as failure:
-            return "failed", f"{call.name} failed: {failure}"
+            return "failed", neutralise(f"{call.name} failed: {failure}")
+        except Exception as error:  # noqa: BLE001 - errors are data: a tool never takes the app down
+            return "failed", (f"{call.name} failed: it could not be completed "
+                              f"({type(error).__name__}). Check the arguments.")
         return "ran", neutralise(text)
 
 
@@ -299,11 +308,16 @@ def _replace_file(path: Path, before: Optional[bytes], text: str) -> None:
     if current != before:
         raise ToolFailure("the file changed after the change was shown. Read it again.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".ares-tmp")
-    tmp.write_bytes(text.encode("utf-8"))
-    if before is not None:
-        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
-    os.replace(tmp, path)
+    # A fresh, exclusively created temporary file: a fixed name could be a planted symlink.
+    handle, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".ares-tmp")
+    try:
+        with os.fdopen(handle, "wb") as out:
+            out.write(text.encode("utf-8"))
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode) if before is not None else 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def _normalise(text: str) -> Tuple[str, List[int]]:
@@ -497,7 +511,9 @@ def run_shell_tool(policy: Policy, paths: store.Paths) -> Tool:
         if argv is not None:
             return Prepared("auto", run=run)
         return Prepared("ask", run=run, request=ApprovalRequest(
-            action="run a shell command", target=command, cwd=str(policy.workspace)))
+            action="run a shell command", target=command, cwd=str(policy.workspace),
+            warning=("This command names a file that looks like credentials."
+                     if policy.mentions_credentials(command) else "")))
 
     return Tool(
         name="run_shell",

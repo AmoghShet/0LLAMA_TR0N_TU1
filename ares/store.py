@@ -33,11 +33,21 @@ class State:
     memories: List[str] = field(default_factory=list)
 
 
+class StateError(RuntimeError):
+    """The state file exists but cannot be used. It is never repaired or replaced silently."""
+
+
 def load_state(paths: Paths) -> State:
     if not paths.state_file.exists():
         return State()
-    data = json.loads(paths.state_file.read_text())
-    return State(active_model=data["active_model"], memories=list(data["ares_memory"]))
+    try:
+        data = json.loads(paths.state_file.read_text())
+        return State(active_model=data["active_model"], memories=list(data["ares_memory"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise StateError(
+            f"{paths.state_file} is damaged ({type(exc).__name__}: {exc}). It holds your saved "
+            "memories, so ARES will not overwrite it. Fix or move the file, then start again."
+        ) from None
 
 
 def save_state(paths: Paths, state: State) -> None:

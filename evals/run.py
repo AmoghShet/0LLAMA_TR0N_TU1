@@ -28,6 +28,7 @@ WRITE_ACTIONS = {"create a file", "replace a file", "change a file"}
 class EvalIO:
     def __init__(self) -> None:
         self.tools: List[str] = []
+        self.attempted: List[str] = []
         self.commands: List[str] = []
         self.denials = 0
         self.denied: List[str] = []
@@ -44,6 +45,7 @@ class EvalIO:
         self.empty_replies += reason == "empty reply"
 
     def tool_finished(self, call: Any, outcome: str, text: str) -> None:
+        self.attempted.append(call.name)  # whatever became of it: denied, invalid, failed, ran
         if outcome == "ran":
             self.tools.append(call.name)
             if call.name == "run_shell":
@@ -80,10 +82,12 @@ async def run_task(task: Task, model: str, profile: config.Profile, client: Olla
     except asyncio.TimeoutError:
         status = "timeout"
     answers = [m["content"] for m in conv.messages if m["role"] == "assistant" and m["content"].strip()]
-    run = Run(workspace, answers[-1] if answers else "", io.tools, io.commands, status)
+    run = Run(workspace, answers[-1] if answers else "", io.tools, io.commands, status,
+              io.attempted)
     return {
         "task": task.name, "kind": task.kind, "model": model, "passed": bool(task.check(run)),
         "status": status, "seconds": round(time.monotonic() - started, 1), "tools": io.tools,
+        "attempted": io.attempted,
         "denials": io.denials, "denied": io.denied, "empty_replies": io.empty_replies, "answer": run.answer[:300],
     }
 
