@@ -320,7 +320,7 @@ def test_tool_step_appears_in_transcript_and_trace(fake, ares_home, workspace):
             assert roles(app) == ["user", "assistant", "tool", "assistant"]
             assert app.conv.messages[2]["content"] == "1| alpha\n2| beta\n[end of file]"
             sent = fake.requests[0]
-            assert [t["function"]["name"] for t in sent["tools"]] == ["read_file"]
+            assert [t["function"]["name"] for t in sent["tools"]][0] == "read_file"
             assert "Tools:" in sent["messages"][0]["content"]
             await app.handle_command("/tools")
             await pilot.pause(0.1)

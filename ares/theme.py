@@ -85,6 +85,16 @@ def context_meter(used: int, total: int, hot: bool) -> Text:
     )
 
 
+def diff_text(diff: str) -> Text:
+    """A unified diff with its +a −b heading; long lines wrap, nothing is cut."""
+    heading, _, body = diff.partition("\n")
+    text = Text(heading + "\n", style=f"bold {AMBER}")
+    for line in body.splitlines():
+        style = USER if line.startswith("+") else HOT if line.startswith("-") else MUTED
+        text.append(visible(line) + "\n", style=style)
+    return text
+
+
 def identity_line(module: str, tools: str, think: str, sector: str) -> Text:
     line = Text.assemble(("◢ ARES", f"bold {RED}"), (" ─ module ", MUTED), (module, f"bold {BODY}"))
     for part in (tools, think, sector):
@@ -155,6 +165,36 @@ Screen {{
     color: {BODY};
 }}
 #prompt-input:focus {{ border: solid {FRAME_FOCUS}; }}
+ApprovalScreen {{ align: center middle; background: {BG} 60%; }}
+#approval {{
+    width: 80%;
+    max-width: 110;
+    height: auto;
+    max-height: 90%;
+    border: double {AMBER};
+    border-title-color: {AMBER};
+    border-title-style: bold;
+    background: {BG};
+    padding: 1 2;
+}}
+#approval > Static {{ height: auto; }}
+#approval-target {{ margin-top: 1; }}
+#approval-diff {{
+    height: auto;
+    max-height: 16;
+    margin: 1 0;
+    border: solid {FRAME};
+    scrollbar-color: {FRAME};
+    scrollbar-background: {BG};
+    scrollbar-size-vertical: 1;
+}}
+#approval-choices {{ margin-top: 1; }}
+#approval-input {{
+    border: solid {AMBER};
+    background: {BG};
+    color: {BODY};
+    margin-top: 1;
+}}
 Footer {{ background: {BG}; color: {MUTED}; }}
 Footer > .footer--key, FooterKey > .footer-key--key {{ color: {RED}; background: {BG}; }}
 FooterKey {{ background: {BG}; color: {MUTED}; }}

@@ -1,6 +1,9 @@
 """Tool registry: schemas, argument validation, permission flow, execution and display."""
 from __future__ import annotations
 
+import difflib
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
@@ -13,6 +16,8 @@ from .prompt import neutralise
 
 READ_MAX_LINES = 150
 LIST_MAX_ENTRIES = 200
+WRITE_MAX_EXISTING_BYTES = 1_000_000
+QUOTES = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}
 
 
 class ToolFailure(Exception):
@@ -240,7 +245,177 @@ def read_file_tool(policy: Policy) -> Tool:
     )
 
 
+# --- write_file and edit_file --------------------------------------------------
+
+def _writable_target(policy: Policy, raw: str) -> Tuple[Optional[Path], str]:
+    """The resolved path, or None with the refusal text."""
+    path = policy.resolve(raw)
+    if not policy.inside(path):
+        return None, "that path is outside the workspace. Choose a path inside the workspace."
+    if policy.protected(path):
+        return None, "that path is protected and cannot be changed."
+    return path, ""
+
+
+def _existing_text(path: Path) -> Tuple[bytes, str]:
+    if not path.is_file():
+        raise ToolFailure("that path is not a regular file.")
+    if path.stat().st_size > WRITE_MAX_EXISTING_BYTES:
+        raise ToolFailure("the existing file is larger than 1 MB, which is too large to change here.")
+    raw = path.read_bytes()
+    try:
+        return raw, raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolFailure("the existing file is not UTF-8 text.") from None
+
+
+def _diff(before: str, after: str) -> str:
+    lines = list(difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=3))[2:]
+    added = sum(1 for line in lines if line.startswith("+"))
+    removed = sum(1 for line in lines if line.startswith("-"))
+    return "\n".join([f"+{added} −{removed}", *lines])
+
+
+def _replace_file(path: Path, before: Optional[bytes], text: str) -> None:
+    """Write through a temporary file, refusing if the file changed since it was shown."""
+    current = path.read_bytes() if path.exists() else None
+    if current != before:
+        raise ToolFailure("the file changed after the change was shown. Read it again.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".ares-tmp")
+    tmp.write_bytes(text.encode("utf-8"))
+    if before is not None:
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+    os.replace(tmp, path)
+
+
+def _normalise(text: str) -> Tuple[str, List[int]]:
+    """Text with trailing whitespace per line removed and curly quotes straightened,
+    plus the original index of every character that was kept."""
+    kept: List[str] = []
+    origin: List[int] = []
+    position = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        stripped = body.rstrip()
+        for offset, char in enumerate(stripped):
+            kept.append(QUOTES.get(char, char))
+            origin.append(position + offset)
+        for offset, char in enumerate(ending):
+            kept.append(char)
+            origin.append(position + len(body) + offset)
+        position += len(line)
+    return "".join(kept), origin
+
+
+def _find_span(text: str, old: str) -> Tuple[int, int]:
+    count = text.count(old)
+    if count == 1:
+        start = text.index(old)
+        return start, start + len(old)
+    if count == 0:
+        normal, origin = _normalise(text)
+        needle = _normalise(old)[0]
+        count = normal.count(needle) if needle else 0
+        if count == 1:
+            start = normal.index(needle)
+            return origin[start], origin[start + len(needle) - 1] + 1
+    if count == 0:
+        raise ToolFailure("the old text was not found in the file. Copy the exact text from "
+                          "read_file output, without the line-number prefixes.")
+    raise ToolFailure(f"the old text was found {count} times. Include more surrounding lines "
+                      "so it is unique.")
+
+
+def _relative(policy: Policy, path: Path) -> str:
+    return str(path.relative_to(policy.workspace))
+
+
+def write_file_tool(policy: Policy) -> Tool:
+    def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
+        path, refusal = _writable_target(policy, args["path"])
+        if path is None:
+            return Prepared("refuse", text=refusal)
+        content = args["content"]
+        if path.exists():
+            before_bytes, before_text = _existing_text(path)
+            action = "replace a file"
+        else:
+            before_bytes, before_text = None, ""
+            action = "create a file"
+
+        async def run() -> str:
+            _replace_file(path, before_bytes, content)
+            lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
+            return f"Wrote {lines} lines to {_relative(policy, path)}"
+
+        return Prepared("ask", run=run, request=ApprovalRequest(
+            action=action, target=str(path), cwd=str(policy.workspace),
+            diff=_diff(before_text, content),
+            warning="This looks like a credentials file." if policy.credential(path) else "",
+        ))
+
+    return Tool(
+        name="write_file",
+        description="Create a file, or replace a whole file, with the given content.",
+        params={
+            "path": Param(str, True, "File path relative to the workspace."),
+            "content": Param(str, True, "The complete new content of the file."),
+        },
+        label="PRINT",
+        target=lambda args: str(policy.resolve(str(args.get("path", "")))),
+        prepare=prepare,
+    )
+
+
+def edit_file_tool(policy: Policy) -> Tool:
+    def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
+        path, refusal = _writable_target(policy, args["path"])
+        if path is None:
+            return Prepared("refuse", text=refusal)
+        old, new = args["old"], args["new"]
+        if not path.exists():
+            raise ToolFailure("there is no such file. Use write_file to create it.")
+        if not old:
+            raise ToolFailure("the old text is empty. Give the exact text to replace.")
+        if old == new:
+            raise ToolFailure("the old and new text are the same.")
+        before_bytes, before_text = _existing_text(path)
+        start, end = _find_span(before_text, old)
+        after_text = before_text[:start] + new + before_text[end:]
+
+        async def run() -> str:
+            _replace_file(path, before_bytes, after_text)
+            return f"Replaced 1 occurrence in {_relative(policy, path)}"
+
+        return Prepared("ask", run=run, request=ApprovalRequest(
+            action="change a file", target=str(path), cwd=str(policy.workspace),
+            diff=_diff(before_text, after_text),
+            warning="This looks like a credentials file." if policy.credential(path) else "",
+        ))
+
+    return Tool(
+        name="edit_file",
+        description="Replace one exact piece of text in a file with new text.",
+        params={
+            "path": Param(str, True, "File path relative to the workspace."),
+            "old": Param(str, True, "The exact text to replace. It must appear once."),
+            "new": Param(str, True, "The text to put in its place."),
+        },
+        label="PRINT",
+        target=lambda args: str(policy.resolve(str(args.get("path", "")))),
+        prepare=prepare,
+    )
+
+
 def build_toolbox(policy: Policy) -> Toolbox:
     toolbox = Toolbox()
     toolbox.register(read_file_tool(policy))
+    if policy.write_tools:
+        toolbox.register(write_file_tool(policy))
+        toolbox.register(edit_file_tool(policy))
+    else:
+        for name in ("write_file", "edit_file", "run_shell"):
+            toolbox.mark_offline(name, "start ARES from a project folder, not your home folder")
     return toolbox

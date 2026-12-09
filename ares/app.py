@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -14,6 +15,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
 
 from . import agent, config, store, theme
+from .approval import ApprovalScreen
 from .ollama import OllamaClient, OllamaError
 from .permissions import Approval, ApprovalRequest, Policy
 from .prompt import build_system_prompt, harness_note
@@ -247,7 +249,9 @@ class AresApp(App):
         self.post(theme.fault_entry(error, fix))
 
     def post_tool_outcome(self, call: agent.ToolCall, outcome: str, text: str) -> None:
-        if outcome == "ran":
+        if outcome == "ran" and call.name in ("write_file", "edit_file"):
+            self.post(theme.outcome_entry("PRINTED", text))
+        elif outcome == "ran":
             lines = text.count("\n") + 1
             self.post(theme.muted_entry(f"returned {lines} line{'s' if lines != 1 else ''}"))
         elif outcome == "failed":
@@ -256,7 +260,14 @@ class AresApp(App):
             self.post(theme.muted_entry(f"not run — {text}"))
 
     async def ask_approval(self, request: ApprovalRequest) -> Approval:
-        return Approval("no", "approval is not available yet")
+        screen = ApprovalScreen(request)
+        try:
+            return await self.push_screen_wait(screen)
+        except asyncio.CancelledError:
+            # Textual shields the wait, so a cancelled turn would leave the screen up.
+            if screen.is_attached:
+                screen.dismiss(None)
+            raise
 
     # --- header ----------------------------------------------------------
 
