@@ -64,13 +64,13 @@ def _within(path: Path, root: Path) -> bool:
 
 
 class Policy:
-    def __init__(self, workspace: Path, paths: store.Paths, source_dir: Path) -> None:
+    def __init__(self, workspace: Path, paths: store.Paths, source_dir: Path, home: Path) -> None:
         self.workspace = workspace
         self.spill_dir = paths.spill_dir.resolve()
         self._protected = [paths.data_dir.resolve(), paths.state_file.resolve(),
                            source_dir.resolve()]
         # A workspace that contains the home directory is too wide to write or execute in.
-        self.write_tools = not _within(Path.home().resolve(), workspace)
+        self.write_tools = not _within(home.resolve(), workspace)
 
     def resolve(self, raw: str) -> Path:
         """Raises OSError, RuntimeError or ValueError for a path that cannot be resolved."""

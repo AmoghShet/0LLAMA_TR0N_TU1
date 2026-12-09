@@ -39,6 +39,7 @@ HELP = f"""Commands
   /rescan                   reload the module list
   /think on|off             reasoning for the current module
   /tools                    tools, workspace and module profile
+  /sector <folder>          bind the workspace (new session); /sector shows it
   /trace                    show or hide the TRACE pane
   /web <query>              search the web and answer from the results
   /clear, /cls              start a new session (memories are kept)
@@ -145,15 +146,13 @@ class AresApp(App):
                  model: Optional[str] = None) -> None:
         super().__init__()
         self.paths = paths
-        self.workspace = workspace
         self.client = OllamaClient(base_url)
         self.state = store.load_state(paths)
         self.active_model: Optional[str] = model or self.state.active_model
         self.model_names: List[str] = []
         self.profiles: Dict[str, config.Profile] = {}
         self.think_overrides: Dict[str, bool] = {}
-        self.policy = Policy(workspace, paths, Path(__file__).resolve().parent)
-        self.toolbox = build_toolbox(self.policy, paths)
+        self._bind(workspace)
         self.busy = False
         self.closing = False
         self.io = TranscriptIO(self)
@@ -231,12 +230,18 @@ class AresApp(App):
 
     # --- conversation ----------------------------------------------------
 
+    def _bind(self, workspace: Path) -> None:
+        """The workspace decides the policy and the tools; both are rebuilt with it."""
+        self.workspace = workspace
+        self.policy = Policy(workspace, self.paths, Path(__file__).resolve().parent, Path.home())
+        self.toolbox = build_toolbox(self.policy, self.paths)
+
     def _new_conversation(self) -> agent.Conversation:
         def system(tools: bool) -> str:
             return build_system_prompt(
                 memories=self.state.memories, workspace=str(self.workspace),
                 today=time.strftime("%Y-%m-%d"), tools=tools,
-                web_search="web_search" in self.toolbox.names(),
+                write_tools=self.policy.write_tools, web_search="web_search" in self.toolbox.names(),
             )
         conv = agent.Conversation(system(False), system(True), store.Trace(self.paths))
         if self.voice_on:
@@ -325,7 +330,12 @@ class AresApp(App):
         profile = self.profile()
         tools = think = ""
         if profile is not None:
-            tools = "tools online" if self.tools_enabled() else "tools offline"
+            if not self.tools_enabled():
+                tools = "chat only"
+            elif not self.policy.write_tools:
+                tools = "read tools only"
+            else:
+                tools = "tools online"
             value = self.think()
             if value is not None:
                 think = f"think {'on' if value else 'off'}" + (" (locked)" if profile.locked else "")
@@ -333,8 +343,8 @@ class AresApp(App):
         if len(sector) > 36:
             sector = "…/" + self.workspace.name
         width = self.identity.size.width or 80
-        self.identity.update(
-            theme.identity_line(module, [tools, think, "sector " + sector], width))
+        self.identity.update(theme.identity_line(
+            module, [theme.sector_part(sector, not self.policy.write_tools), tools, think], width))
         self.refresh_activity()
 
     def refresh_activity(self) -> None:
@@ -365,6 +375,10 @@ class AresApp(App):
     def _tick_glyph(self) -> None:
         self._glyph += 1
         self.refresh_activity()
+
+    def _read_only_notice(self) -> str:
+        return (f"SECTOR {self._short_path(self.workspace)} IS READ-ONLY — ARES cannot create, change "
+                "or run anything here. Bind a project folder: /sector <folder>")
 
     @staticmethod
     def _short_path(path: Path) -> str:
@@ -414,12 +428,12 @@ class AresApp(App):
         except (httpx.HTTPError, OllamaError) as exc:
             self.fault(f"Could not prepare {self.active_model}: {exc}", "/rescan retries.")
             return
-        tools = ", ".join(self.toolbox.names()) or "none"
+        tools = ", ".join(self.toolbox.names()) if self.tools_enabled() else "none (chat only)"
         self.post(theme.boot_entry(
             "POPULATE", f"module {self.active_model} · sector "
             f"{self._short_path(self.workspace)} · tools: {tools}"))
         if not self.policy.write_tools:
-            self.system("write and execute tools offline — start ARES from a project folder")
+            self.post(theme.warning_entry(self._read_only_notice()))
         profile = self.profile()
         if profile and not profile.tools:
             options = [f"/switch model {name} ({why})" for name, why in (
@@ -726,6 +740,8 @@ class AresApp(App):
                 self.system("TRACE VISIBLE" if self.trace_log.display else "TRACE HIDDEN")
         elif cmd == "tools":
             self._command_tools()
+        elif cmd == "sector":
+            self._command_sector(arg)
         elif cmd == "copy":
             self._command_copy()
         elif cmd == "voice":
@@ -852,6 +868,28 @@ class AresApp(App):
             return
         self.think_overrides[self.active_model] = arg == "on"
         self.system(f"Reasoning {arg} for {self.active_model}, from the next request.")
+        self.refresh_header()
+
+    def _command_sector(self, arg: str) -> None:
+        if not arg:
+            state = "read-only" if not self.policy.write_tools else "write tools online"
+            self.system(f"SECTOR {self.workspace} — {state}. /sector <folder> binds another.")
+            return
+        target = Path(arg).expanduser()
+        if not target.is_absolute():
+            target = self.workspace / target
+        if not target.is_dir():
+            self.fault(f"SECTOR NOT FOUND — {target} is not a folder.")
+            return
+        self._bind(target.resolve())
+        self.io.reset_trace()
+        self.conv = self._new_conversation()
+        self.system(f"SECTOR BOUND — {self._short_path(self.workspace)}. The system prompt is set "
+                    "per session, so the context was cleared (memories are kept).")
+        if self.policy.write_tools:
+            self.system("Write tools online: " + ", ".join(self.toolbox.names()))
+        else:
+            self.post(theme.warning_entry(self._read_only_notice()))
         self.refresh_header()
 
     def _command_tools(self) -> None:

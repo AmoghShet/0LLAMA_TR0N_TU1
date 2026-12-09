@@ -618,7 +618,7 @@ def build_toolbox(policy: Policy, paths: store.Paths) -> Toolbox:
         toolbox.register(run_shell_tool(policy, paths))
     else:
         for name in ("write_file", "edit_file", "run_shell"):
-            toolbox.mark_offline(name, "start ARES from a project folder, not your home folder")
+            toolbox.mark_offline(name, "the sector is read-only; bind a project folder with /sector <folder>")
     key = os.environ.get("OLLAMA_API_KEY")
     if key:
         toolbox.register(web_search_tool(key))

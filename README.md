@@ -38,7 +38,7 @@ The approval screen shows the exact command or path. Type `/yes` to allow it onc
 
 Things to know before trusting it:
 
-- ARES never writes outside the workspace, into any `.git` folder, or into its own files. If you start it in your home folder, the write and shell tools stay off.
+- ARES never writes outside the workspace, into any `.git` folder, or into its own files. In your home folder (or `/`) the sector is **READ-ONLY**: the write and shell tools stay off, the header shows `READ-ONLY`, and ARES is told it cannot write. `/sector <folder>` binds a project folder without restarting (it starts a new session; memories are kept); `/sector` alone shows the current one.
 - The read-only command list is a convenience, **not a security boundary**: it decides what you are asked about. Known gap: a `clean` filter configured in a repository can still run when ARES runs `git diff` without asking.
 - A small local model is good at short tasks (one to five steps) with you watching. It is not reliable for long unattended work. A turn stops after 8 tool steps.
 - Output longer than a screenful is saved under `~/.ares/spill/` and ARES is told where.

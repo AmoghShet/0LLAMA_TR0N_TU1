@@ -152,7 +152,7 @@ def test_narrow_windows_keep_the_transcript_usable(fake, ares_home, workspace):
 
 def test_home_folder_workspace_says_what_is_offline(fake, ares_home):
     async def steps(app, pilot):
-        assert "write and execute tools offline — start ARES from a project folder" in transcript(app)
+        assert "IS READ-ONLY" in transcript(app) and "/sector <folder>" in transcript(app)
         assert "run_shell" not in app.toolbox.names()
     in_app(fake, ares_home, Path.home().resolve(), steps)
 

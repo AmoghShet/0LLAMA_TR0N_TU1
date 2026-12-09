@@ -13,7 +13,7 @@ from tests.helpers import RecordingIO, run
 
 @pytest.fixture
 def policy(workspace, ares_home, tmp_path):
-    made = Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc")
+    made = Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc", Path.home())
     made.paths = store.Paths(ares_home)
     return made
 
@@ -152,7 +152,7 @@ def test_writes_outside_or_on_protected_paths_are_refused_without_asking(policy,
         assert io.requests == []
     assert not (tmp_path / "x.txt").exists() and not (outside / "x.txt").exists()
 
-    inner = Policy(ares_home, store.Paths(ares_home), ares_home / "appsrc")
+    inner = Policy(ares_home, store.Paths(ares_home), ares_home / "appsrc", Path.home())
     inner_box = build_toolbox(inner, store.Paths(ares_home))
     for target in (".ares/traces/x.jsonl", ".tron_ares_state.json", "appsrc/agent.py"):
         assert use(inner_box, "write_file", path=target, content="x")[0] == "refused"
@@ -160,7 +160,7 @@ def test_writes_outside_or_on_protected_paths_are_refused_without_asking(policy,
 
 def test_home_folder_workspace_registers_no_write_or_shell_tool(ares_home, tmp_path):
     for workspace in (Path.home().resolve(), Path.home().resolve().parent):
-        toolbox = build_toolbox(Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc"), store.Paths(ares_home))
+        toolbox = build_toolbox(Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc", Path.home()), store.Paths(ares_home))
         assert toolbox.names() == ["read_file", "web_fetch"]
         assert any("write_file: offline" in line for line in toolbox.status_lines())
 

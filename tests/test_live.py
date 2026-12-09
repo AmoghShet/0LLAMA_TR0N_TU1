@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +19,8 @@ pytestmark = pytest.mark.live
 def new_conversation(workspace, tools=False):
     def system(with_tools):
         return build_system_prompt(memories=[], workspace=str(workspace), today="2026-12-09",
-                                   tools=with_tools, web_search=False)
+                                   tools=with_tools, write_tools=True,
+                                   web_search=False)
     return agent.Conversation(system(False), system(True))
 
 
@@ -68,7 +70,7 @@ def test_three_read_tasks(workspace, ares_home, tmp_path):
 
     async def body():
         client = OllamaClient()
-        policy = Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc")
+        policy = Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc", Path.home())
         try:
             for prompt, expected in tasks:
                 conv = new_conversation(workspace, tools=True)

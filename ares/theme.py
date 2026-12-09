@@ -43,6 +43,10 @@ def system_entry(text: str) -> Text:
     return Text.assemble(("· SYSTEM", MUTED), "  ", (visible(text), MUTED))
 
 
+def warning_entry(text: str) -> Text:
+    return Text.assemble(("▲ SYSTEM", f"bold {AMBER}"), "  ", (visible(text), AMBER))
+
+
 def muted_entry(text: str) -> Text:
     return Text(visible(text), style=MUTED)
 
@@ -111,16 +115,24 @@ def diff_text(diff: str) -> Text:
     return text
 
 
+def sector_part(sector: str, read_only: bool) -> Text:
+    part = Text("sector " + sector, style=MUTED)
+    if read_only:
+        part.append(" READ-ONLY", style=f"bold {AMBER}")
+    return part
+
+
 def identity_line(module: str, parts: list, width: int) -> Text:
-    """Module first; further parts are added left to right only while they fit."""
+    """Module first; further parts (str or Text) are added left to right only while they fit."""
     line = Text.assemble(("◢ ARES", f"bold {RED}"), (" ─ module ", MUTED), (module, f"bold {BODY}"))
     for part in parts:
         if not part:
             continue
-        if line.cell_len + 3 + len(part) > width:
+        piece = part if isinstance(part, Text) else Text(part, style=MUTED)
+        if line.cell_len + 3 + piece.cell_len > width:
             break
         line.append(" ─ ", style=MUTED)
-        line.append(part, style=MUTED)
+        line.append_text(piece)
     return line
 
 

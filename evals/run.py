@@ -63,12 +63,15 @@ async def run_task(task: Task, model: str, profile: config.Profile, client: Olla
                    paths: store.Paths) -> Dict[str, Any]:
     workspace = Path(tempfile.mkdtemp(prefix="ares-eval-")).resolve()
     task.setup(workspace)
-    policy = Policy(workspace, paths, Path(agent.__file__).resolve().parent)
+    # A read-only task gets the policy the home folder gets: the workspace as "home".
+    home = workspace if task.read_only else Path.home()
+    policy = Policy(workspace, paths, Path(agent.__file__).resolve().parent, home)
     toolbox = build_toolbox(policy, paths)
 
     def system(tools: bool) -> str:
-        return build_system_prompt(memories=[], workspace=str(workspace),
-                                   today=time.strftime("%Y-%m-%d"), tools=tools, web_search=False)
+        return build_system_prompt(memories=list(task.memories), workspace=str(workspace),
+                                   today=time.strftime("%Y-%m-%d"), tools=tools,
+                                   write_tools=policy.write_tools, web_search=False)
 
     conv = agent.Conversation(system(False), system(True), store.Trace(paths))
     io = EvalIO()
