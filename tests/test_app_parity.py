@@ -299,3 +299,30 @@ def test_trace_file_and_nothing_outside_home(fake, ares_home, workspace):
     assert events[1]["status"] == "done"
     assert list(workspace.iterdir()) == []
     assert store.Paths(ares_home).state_file.exists()
+
+
+def test_tool_step_appears_in_transcript_and_trace(fake, ares_home, workspace):
+    from tests.fake_ollama import text_reply, tool_reply
+
+    (workspace / "notes.txt").write_text("alpha\nbeta\n")
+    fake.script += [tool_reply({"name": "read_file", "args": {"path": "notes.txt"}}),
+                    text_reply("It has two lines.")]
+
+    async def body():
+        app = make_app(fake.url, ares_home, workspace)
+        async with app.run_test(size=SIZE) as pilot:
+            await pilot.pause(0.4)
+            await submit(app, pilot, "what is in notes.txt")
+            await idle(app, pilot)
+            text = transcript(app)
+            assert f"SCAN ▸ {workspace / 'notes.txt'}" in text
+            assert "returned 3 lines" in text and "◢ ARES  It has two lines." in text
+            assert roles(app) == ["user", "assistant", "tool", "assistant"]
+            assert app.conv.messages[2]["content"] == "1| alpha\n2| beta\n[end of file]"
+            sent = fake.requests[0]
+            assert [t["function"]["name"] for t in sent["tools"]] == ["read_file"]
+            assert "Tools:" in sent["messages"][0]["content"]
+            await app.handle_command("/tools")
+            await pilot.pause(0.1)
+            assert "read_file: online" in transcript(app)
+    run(body())

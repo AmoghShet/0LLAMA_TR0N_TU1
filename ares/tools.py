@@ -1,13 +1,18 @@
-"""Tool registry: schemas, argument validation, execution and transcript display."""
+"""Tool registry: schemas, argument validation, permission flow, execution and display."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from rich.text import Text
 
 from . import config, theme
+from .permissions import ApprovalRequest, Policy
 from .prompt import neutralise
+
+READ_MAX_LINES = 150
+LIST_MAX_ENTRIES = 200
 
 
 class ToolFailure(Exception):
@@ -24,19 +29,30 @@ class Param:
 
 
 @dataclass
+class Prepared:
+    """What a tool call will do, decided before anything happens."""
+
+    kind: str  # auto | ask | refuse
+    run: Optional[Callable[[], Awaitable[str]]] = None
+    request: Optional[ApprovalRequest] = None
+    text: str = ""
+
+
+@dataclass
 class Tool:
     name: str
     description: str
     params: Dict[str, Param]
-    run: Callable[[Dict[str, Any]], Awaitable[str]]
     label: str
     target: Callable[[Dict[str, Any]], str]
+    prepare: Callable[[Dict[str, Any], Any], Prepared]
 
 
 class Toolbox:
     def __init__(self) -> None:
         self._tools: Dict[str, Tool] = {}
         self._offline: Dict[str, str] = {}
+        self._grants: Set[str] = set()
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
@@ -112,7 +128,119 @@ class Toolbox:
     async def execute(self, call: Any, conv: Any, io: Any) -> Tuple[str, str]:
         tool = self._tools[call.name]
         try:
-            text = await tool.run(call.args)
+            prepared = tool.prepare(call.args, conv)
+            if prepared.kind == "refuse":
+                return "refused", f"{call.name} failed: {prepared.text}"
+            if prepared.kind == "ask" and call.key not in self._grants:
+                approval = await io.approve(prepared.request)
+                if approval.decision == "halt":
+                    return "halt", ""
+                if approval.decision == "no":
+                    reason = f" Reason: {approval.reason}" if approval.reason else ""
+                    return "denied", "User denied this action." + reason
+                if approval.decision == "always":
+                    self._grants.add(call.key)
+            text = await prepared.run()
         except ToolFailure as failure:
             return "failed", f"{call.name} failed: {failure}"
         return "ran", neutralise(text)
+
+
+# --- read_file ---------------------------------------------------------------
+
+def _list_folder(path: Path) -> str:
+    entries = sorted(path.iterdir(), key=lambda p: p.name.casefold())
+    lines = [p.name + ("/" if p.is_dir() else "") for p in entries[:LIST_MAX_ENTRIES]]
+    footer = "[more entries not shown]" if len(entries) > LIST_MAX_ENTRIES else "[end of listing]"
+    return "\n".join([f"Folder {path.name}/ contains:", *lines, footer])
+
+
+def _read_lines(path: Path, offset: int, limit: int) -> str:
+    cap = config.TOOL_OUTPUT_CAP
+    with path.open("rb") as probe:
+        if b"\x00" in probe.read(8192):
+            raise ToolFailure("it is a binary file and cannot be shown as text.")
+    lines: List[str] = []
+    used = 0
+    number = 0
+    more = False
+    with path.open("r", errors="replace", newline="") as handle:
+        while True:
+            # Bounded reads, so one enormous line cannot be pulled into memory whole.
+            piece = handle.readline(cap + 1)
+            if not piece:
+                break
+            number += 1
+            complete = piece.endswith("\n")
+            while not complete:
+                rest = handle.readline(65536)
+                if not rest:
+                    break
+                complete = rest.endswith("\n")
+            if number < offset:
+                continue
+            text = piece.rstrip("\r\n")
+            if len(lines) == limit:
+                more = True
+                break
+            if used + len(text) > cap:
+                if lines:
+                    more = True
+                    break
+                text = text[:cap] + " [line cut]"
+            lines.append(f"{number}| {text}")
+            used += len(text) + 1
+            if used >= cap:
+                more = bool(handle.readline(1))
+                break
+    if more:
+        footer = f"[more lines follow — call again with offset={int(lines[-1].split('|')[0]) + 1}]"
+    else:
+        footer = "[end of file]"
+    return "\n".join([*lines, footer])
+
+
+def read_file_tool(policy: Policy) -> Tool:
+    def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
+        path = policy.resolve(args["path"])
+        offset = args.get("offset", 1)
+        limit = min(args.get("limit", READ_MAX_LINES), READ_MAX_LINES)
+        if offset < 1 or limit < 1:
+            raise ToolFailure("offset and limit start at 1.")
+        if not path.exists():
+            raise ToolFailure("there is no such file or folder. Use read_file on the folder to list it.")
+        if not (path.is_dir() or path.is_file()):
+            raise ToolFailure("it is not a regular file or a folder.")
+
+        async def run() -> str:
+            return _list_folder(path) if path.is_dir() else _read_lines(path, offset, limit)
+
+        credential = policy.credential(path)
+        if policy.spill(path) or (policy.inside(path) and not credential):
+            return Prepared("auto", run=run)
+        return Prepared("ask", run=run, request=ApprovalRequest(
+            action="read a file outside the workspace" if not policy.inside(path)
+            else "read a file that may hold credentials",
+            target=str(path), cwd=str(policy.workspace),
+            warning="This looks like a credentials file." if credential else "",
+            allow_always=True,
+        ))
+
+    return Tool(
+        name="read_file",
+        description="Read a text file with line numbers, or list a folder.",
+        params={
+            "path": Param(str, True, "File or folder path relative to the workspace. Use . for the workspace folder itself."),
+            "offset": Param(int, False, "First line to read. Default 1."),
+            "limit": Param(int, False, "Lines to read, at most 150."),
+        },
+        label="SCAN",
+        target=lambda args: str(policy.resolve(str(args.get("path", "")))),
+        prepare=prepare,
+    )
+
+
+def build_toolbox(policy: Policy) -> Toolbox:
+    toolbox = Toolbox()
+    toolbox.register(read_file_tool(policy))
+    return toolbox

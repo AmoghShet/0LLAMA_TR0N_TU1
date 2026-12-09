@@ -50,3 +50,37 @@ def test_reply_context_and_prefix_cache(workspace):
             await client.unload(MODEL)
             await client.aclose()
     run(body())
+
+
+def test_three_read_tasks(workspace, ares_home, tmp_path):
+    from ares import store
+    from ares.permissions import Approval, Policy
+    from ares.tools import build_toolbox
+
+    (workspace / "notes.txt").write_text("".join(f"entry {i}\n" for i in range(1, 38)))
+    (workspace / "config.ini").write_text("[server]\nhost = grid.local\nport = 8443\n")
+    (workspace / "todo.md").write_text("- calibrate\n")
+    tasks = [
+        ("How many lines does notes.txt have?", "37"),
+        ("What port is set in config.ini?", "8443"),
+        ("List the files in this folder.", "config.ini"),
+    ]
+
+    async def body():
+        client = OllamaClient()
+        policy = Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc")
+        try:
+            for prompt, expected in tasks:
+                conv = new_conversation(workspace, tools=True)
+                io = RecordingIO(approvals=[Approval("no")] * 8)
+                result = await turn(conv, client, prompt, toolbox=build_toolbox(policy),
+                                    tools=True, io=io)
+                answer = conv.messages[-1]["content"] if conv.messages else ""
+                tools_used = [e[1] for e in io.events if e[0] == "tool_started"]
+                print(f"\nLIVE-READ {'PASS' if expected in answer else 'FAIL'} status={result.status} "
+                      f"calls={result.calls} tools={tools_used} {result.seconds:.1f}s :: "
+                      f"{prompt!r} -> {answer[:140]!r}")
+        finally:
+            await client.unload(MODEL)
+            await client.aclose()
+    run(body())

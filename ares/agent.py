@@ -129,12 +129,15 @@ class Conversation:
         return [{"role": "system", "content": self.system[tools]}] + self.messages
 
     def mask_old_tool_results(self) -> bool:
-        results = [m for m in self.messages if m.get("role") == "tool"]
+        """Blank every substantial tool result except the two most recent ones."""
+        substantial = [
+            m for m in self.messages
+            if m.get("role") == "tool" and len(m["content"]) > MASK_MIN_CHARS
+            and not m["content"].startswith("[output of ")
+        ]
         removed = 0
-        for message in results[:-2]:
+        for message in substantial[:-2]:
             content = message["content"]
-            if len(content) <= MASK_MIN_CHARS or content.startswith("[output of "):
-                continue
             message["content"] = MASK_TEXT.format(tool=message.get("tool_name", "tool"))
             removed += len(content) - len(message["content"])
         self._pending_chars -= removed

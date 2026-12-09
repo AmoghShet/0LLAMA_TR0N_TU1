@@ -15,8 +15,9 @@ from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
 
 from . import agent, config, store, theme
 from .ollama import OllamaClient, OllamaError
+from .permissions import Approval, ApprovalRequest, Policy
 from .prompt import build_system_prompt, harness_note
-from .tools import Toolbox
+from .tools import build_toolbox
 
 BUSY = "ARES is mid-cycle. Press esc to interrupt."
 DISCLAIMER = (
@@ -115,6 +116,9 @@ class TranscriptIO:
     def usage(self, usage: agent.Usage) -> None:
         self.app.refresh_activity()
 
+    async def approve(self, request: ApprovalRequest) -> Approval:
+        return await self.app.ask_approval(request)
+
 
 class AresApp(App):
     TITLE = "ARES"
@@ -143,7 +147,8 @@ class AresApp(App):
         self.model_names: List[str] = []
         self.profiles: Dict[str, config.Profile] = {}
         self.think_overrides: Dict[str, bool] = {}
-        self.toolbox = Toolbox()
+        self.policy = Policy(workspace, paths, Path(__file__).resolve().parent)
+        self.toolbox = build_toolbox(self.policy)
         self.busy = False
         self.closing = False
         self.io = TranscriptIO(self)
@@ -242,7 +247,16 @@ class AresApp(App):
         self.post(theme.fault_entry(error, fix))
 
     def post_tool_outcome(self, call: agent.ToolCall, outcome: str, text: str) -> None:
-        self.post(theme.muted_entry(f"{call.name}: {outcome}"))
+        if outcome == "ran":
+            lines = text.count("\n") + 1
+            self.post(theme.muted_entry(f"returned {lines} line{'s' if lines != 1 else ''}"))
+        elif outcome == "failed":
+            self.post(theme.muted_entry(text))
+        else:
+            self.post(theme.muted_entry(f"not run — {text}"))
+
+    async def ask_approval(self, request: ApprovalRequest) -> Approval:
+        return Approval("no", "approval is not available yet")
 
     # --- header ----------------------------------------------------------
 
