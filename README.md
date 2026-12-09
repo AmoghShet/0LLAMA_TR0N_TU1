@@ -1,163 +1,43 @@
-# 0LLAMA_TR0N_TU1
-Rudimentary Python based Ollama TUI inspired by Tron
+# ARES
 
-A compact Textual-based terminal UI that lets you interact with local Ollama models in a Tron-inspired “ARES” interface.
-The app streams model thinking (cognitive trace) and assistant responses, supports simple persistent memories, and persists the active module + memories to `~/.tron_ares_state.json`.
+A terminal harness for local Ollama models, styled after the Grid. ARES answers in character, and can act: read and change files, run commands, search the web, listen and speak — showing each action plainly and asking before anything that changes your machine.
 
----
+Unofficial fan project inspired by the TRON films; not affiliated with or endorsed by Disney.
 
-## Features
+Tested on macOS 27 with Ollama 0.40.21, Python 3.10 and Textual 6.6.
 
-* List local Ollama models and select an active “thinking module”
-* Streamed chat completions from Ollama with a dedicated “thinking” pane
-* Shared conversation history (session-only) + persistent ARES memory items
-* Keyboard shortcuts and slash commands for quick control
-* Minimal, Tron-themed UI using `textual` + `rich`
-* Web search with `/web`, via the `ddgs` library
-
----
-
-## Requirements
-
-* Python 3.10+ (3.11 recommended)
-* Local Ollama HTTP API accessible (default `http://localhost:11434`)
-* Python packages:
-
-  * `textual`
-  * `rich`
-  * `httpx`
-  * `ddgs`
-  * `psutil`
-
-Install them with `pip install -r requirements.txt`.
-
----
-
-## Files
-
-Place the provided script (example name `tron_ares.py`) in a project folder. The app persists lightweight state to:
-
-```
-~/.tron_ares_state.json
-```
-
-This file stores:
-
-```json
-{
-  "active_model": "<model-name>",
-  "ares_memory": ["fact 1", "fact 2", ...]
-}
-```
-
----
-
-## Running
-
-Ensure your Ollama server is running and has models available (e.g. with `ollama pull <model>` from the Ollama CLI). Then:
+## Start
 
 ```bash
-python tron_ares.py
+pip install -r requirements.txt
+bin/ares
 ```
 
-If you need to point the client at a non-default Ollama base URL, modify the `TronChatApp` instantiation in `__main__`:
+Run `bin/ares` from the project folder you want ARES to work in: that folder is its workspace. An alias makes it available everywhere (a symlink will not work):
 
-```py
-if __name__ == "__main__":
-    app = TronChatApp(base_url="http://<host>:<port>")
-    app.run()
+```bash
+alias ares="/path/to/this/repo/bin/ares"
 ```
 
----
+Options: `--workspace PATH`, `--base-url URL` (default `http://localhost:11434`), `--model NAME`.
 
-## UI / Keybindings
+## Modules
 
-* `Ctrl+P` — Focus prompt input
-* `Ctrl+T` — Focus module list (left pane)
-* `Ctrl+L` — Clear chat
-* `Esc` — Interrupt the reply in progress
-* `Ctrl+C` — Quit
+ARES pins every request to an 8,192-token context. The recommended module is `qwen3.5:4b`. `/tools` shows what the current module can do; `/switch model <name>` changes it; `/rescan` reloads the list after `ollama pull`.
 
-Use arrow keys + Enter to switch module in the left pane.
+## Commands
 
----
+`/help` lists them. Keys: `ctrl+p` prompt, `ctrl+t` modules, `ctrl+l` clear, `esc` interrupt, `ctrl+c` quit.
 
-## Chat commands (slash-style)
+## Where things are kept
 
-Type commands in the prompt (start with `/`). Key commands implemented:
+- Memories and the last module: `~/.tron_ares_state.json` (shared with version 1).
+- Session traces and long command output: `~/.ares/`.
+- Set `ARES_HOME` to keep all of that somewhere else.
 
-Navigation / modules
+## Development
 
+```bash
+python3 -m pytest            # offline suite, no model needed
+python3 -m pytest -m live    # short checks against a real model
 ```
-/switch model <name|prefix>    — switch active module by name/prefix
-```
-
-Chat & session
-
-```
-/clear, /cls                   — clear current chat
-/bye, /exit, /quit, /terminate — close the TUI
-/web                           — perform a web search
-```
-
-Memory
-
-```
-/remember <fact>               — store persistent memory
-/mem, /memory, /memories       — list memories
-/delete mem <index>            — delete memory (1-based)
-/delete memory <index>         — same as above
-/forget <index>                — shortcut for delete
-/yes, /y                       — confirm pending delete
-/no, /n                        — cancel pending delete
-/reset mem|memories            — wipe all persistent memories
-```
-
-System
-
-```
-/system <text>                 — append extra system instructions (session-only)
-```
-
-Help
-
-```
-/help or /?                    — shows available commands
-```
-
-Unknown or malformed commands will be logged to the system pane.
-
----
-
-## Behavior & Persistence
-
-* Conversation messages are **session-only** (cleared on restart unless you export them yourself).
-* `ARES` persistent memory and the last active module are saved to `~/.tron_ares_state.json`.
-* The app updates the ARES system prompt dynamically to include persistent memories and the active module.
-
----
-
-## Error handling / Troubleshooting
-
-* If the app cannot reach Ollama it will log an error in the UI: `Unable to talk to Ollama API`.
-
-  * Confirm Ollama is running and accessible at `http://localhost:11434` (or change the base URL).
-  * Ensure at least one model is pulled locally (use the Ollama CLI: `ollama pull <model>`).
-* If no models are found the UI suggests: `Use ollama pull in another terminal`.
-* A corrupted state file stops the app at startup with an error. It is not ignored, because the next save would overwrite the stored memories.
-
----
-
-## Customization
-
-* UI styling: modify the `CSS` string in the `TronChatApp` class.
-* Default base URL: change `TronChatApp(base_url=...)` in `__main__` or extend the app to read an environment variable / CLI flag.
-* To add features such as exporting conversation history, extend `TronChatApp` methods where conversation messages are managed.
-
----
-
-## Development notes
-
-* `OllamaClient` uses `httpx.AsyncClient` and streams the Ollama `/api/chat` endpoint.
-* The app uses `textual.work` for background tasks (`refresh_models`, `run_turn`) so the UI stays responsive while streaming.
-* System prompt is built in `_build_ares_system_prompt` and inserted as the first system message of the session.

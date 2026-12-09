@@ -1,0 +1,161 @@
+"""Palette, glyphs, CSS and text builders. The only module that holds colour values."""
+from __future__ import annotations
+
+from rich.text import Text
+
+BG = "#050507"
+FRAME = "#7f1d1d"
+FRAME_FOCUS = "#b91c1c"
+RED = "#ff3b30"
+HOT = "#ff6b5b"
+BODY = "#efe3dc"
+MUTED = "#9ca3af"
+USER = "#7dd3fc"
+PERMANENCE = "#f2f7ff"
+AMBER = "#facc15"
+
+PALETTE = {BG, FRAME, FRAME_FOCUS, RED, HOT, BODY, MUTED, USER, PERMANENCE, AMBER}
+
+ACTIVITY_GLYPHS = "◢◣◤◥"
+WRITE_HEAD = "▌"
+
+
+def visible(text: str) -> str:
+    """Show control and bidirectional characters as escapes instead of obeying them."""
+    return "".join(
+        c if c.isprintable() or c in "\n\t" else f"\\u{ord(c):04x}" for c in text
+    )
+
+
+def user_entry(text: str) -> Text:
+    return Text.assemble(("▷ USER", f"bold {USER}"), "  ", (visible(text), USER))
+
+
+def system_entry(text: str) -> Text:
+    return Text.assemble(("· SYSTEM", MUTED), "  ", (visible(text), MUTED))
+
+
+def muted_entry(text: str) -> Text:
+    return Text(visible(text), style=MUTED)
+
+
+def fault_entry(error: str, fix: str = "") -> Text:
+    entry = Text.assemble((" FAULT ", f"bold {BG} on {RED}"), " ", (visible(error), BODY))
+    if fix:
+        entry.append("\n" + fix, style=MUTED)
+    return entry
+
+
+def reply_entry(text: str, *, streaming: bool) -> Text:
+    entry = Text.assemble(("◢ ARES", f"bold {RED}"), "  ", (visible(text), BODY))
+    if streaming:
+        entry.append(WRITE_HEAD, style=HOT)
+    return entry
+
+
+def tool_entry(label: str, target: str) -> Text:
+    return Text.assemble((label, f"bold {RED}"), (" ▸ ", MUTED), (visible(target), BODY))
+
+
+def outcome_entry(label: str, detail: str = "") -> Text:
+    entry = Text(label, style=f"bold {RED}")
+    if detail:
+        entry.append("  " + visible(detail), style=MUTED)
+    return entry
+
+
+def permanence_entry(text: str) -> Text:
+    return Text.assemble(("◇ ", PERMANENCE), (visible(text), PERMANENCE))
+
+
+def trace_text(reasoning: str) -> Text:
+    return Text.assemble(
+        ("⋯ TRACE", f"bold {RED}"), ("  model reasoning — unverified\n", MUTED),
+        (visible(reasoning), MUTED),
+    )
+
+
+def context_meter(used: int, total: int, hot: bool) -> Text:
+    cells = 8
+    filled = min(cells, round(cells * used / total)) if total else 0
+    colour = HOT if hot else MUTED
+    return Text.assemble(
+        ("ctx ", MUTED), ("▰" * filled + "▱" * (cells - filled), colour),
+        (f" {used / 1000:.1f}k/{total / 1000:.1f}k", colour),
+    )
+
+
+def identity_line(module: str, tools: str, think: str, sector: str) -> Text:
+    line = Text.assemble(("◢ ARES", f"bold {RED}"), (" ─ module ", MUTED), (module, f"bold {BODY}"))
+    for part in (tools, think, sector):
+        if part:
+            line.append(" ─ ", style=MUTED)
+            line.append(part, style=MUTED)
+    return line
+
+
+CSS = f"""
+Screen {{
+    background: {BG};
+    color: {BODY};
+}}
+#root {{ height: 100%; }}
+#sidebar {{
+    width: 28;
+    min-width: 22;
+    border: solid {FRAME};
+    border-title-color: {RED};
+    padding: 0 1;
+}}
+#main {{
+    border: solid {FRAME};
+    padding: 0 1;
+}}
+#logo {{
+    height: 2;
+    color: {RED};
+    text-style: bold;
+}}
+#model-list {{
+    height: 1fr;
+    background: {BG};
+}}
+#model-list > ListItem {{ background: {BG}; color: {BODY}; }}
+#model-list > ListItem.-highlight {{ background: {FRAME}; color: {PERMANENCE}; }}
+#help-text {{ color: {MUTED}; margin-top: 1; }}
+#identity {{ height: 1; }}
+#activity {{ height: 1; margin-bottom: 1; }}
+#chat-row {{ height: 1fr; }}
+#chat-log, #trace-log {{
+    border: solid {FRAME};
+    border-title-color: {RED};
+    padding: 0 1;
+    scrollbar-color: {FRAME};
+    scrollbar-color-hover: {FRAME_FOCUS};
+    scrollbar-color-active: {RED};
+    scrollbar-background: {BG};
+    scrollbar-background-hover: {BG};
+    scrollbar-background-active: {BG};
+    scrollbar-corner-color: {BG};
+    scrollbar-size-vertical: 1;
+}}
+#chat-log:focus, #trace-log:focus, #model-list:focus {{ border: solid {FRAME_FOCUS}; }}
+#chat-log {{ height: 1fr; }}
+#trace-log {{ width: 34; min-width: 26; }}
+/* An anchored pane sticks to the bottom of its content, so content shorter
+   than the pane would sit at the bottom edge unless it fills the pane. */
+#chat-entries, #trace-text {{
+    height: auto;
+    min-height: 100%;
+}}
+#prompt-input {{
+    height: 3;
+    border: solid {FRAME};
+    background: {BG};
+    color: {BODY};
+}}
+#prompt-input:focus {{ border: solid {FRAME_FOCUS}; }}
+Footer {{ background: {BG}; color: {MUTED}; }}
+Footer > .footer--key, FooterKey > .footer-key--key {{ color: {RED}; background: {BG}; }}
+FooterKey {{ background: {BG}; color: {MUTED}; }}
+"""

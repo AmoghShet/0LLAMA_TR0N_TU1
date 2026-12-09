@@ -1,0 +1,4 @@
+#!/bin/sh
+# Start ARES from any folder; that folder becomes the workspace.
+here="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m ares "$@"
