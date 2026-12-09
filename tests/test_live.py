@@ -73,7 +73,7 @@ def test_three_read_tasks(workspace, ares_home, tmp_path):
             for prompt, expected in tasks:
                 conv = new_conversation(workspace, tools=True)
                 io = RecordingIO(approvals=[Approval("no")] * 8)
-                result = await turn(conv, client, prompt, toolbox=build_toolbox(policy),
+                result = await turn(conv, client, prompt, toolbox=build_toolbox(policy, store.Paths(ares_home)),
                                     tools=True, io=io)
                 answer = conv.messages[-1]["content"] if conv.messages else ""
                 tools_used = [e[1] for e in io.events if e[0] == "tool_started"]

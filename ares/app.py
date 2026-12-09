@@ -150,7 +150,7 @@ class AresApp(App):
         self.profiles: Dict[str, config.Profile] = {}
         self.think_overrides: Dict[str, bool] = {}
         self.policy = Policy(workspace, paths, Path(__file__).resolve().parent)
-        self.toolbox = build_toolbox(self.policy)
+        self.toolbox = build_toolbox(self.policy, paths)
         self.busy = False
         self.closing = False
         self.io = TranscriptIO(self)
@@ -251,6 +251,15 @@ class AresApp(App):
     def post_tool_outcome(self, call: agent.ToolCall, outcome: str, text: str) -> None:
         if outcome == "ran" and call.name in ("write_file", "edit_file"):
             self.post(theme.outcome_entry("PRINTED", text))
+        elif call.name == "run_shell" and outcome in ("ran", "failed"):
+            status, _, output = text.partition("\n")
+            self.post(theme.outcome_entry(status.upper()))
+            if output:
+                lines = output.splitlines()
+                shown = lines[-12:]
+                if len(lines) > 12:
+                    shown.insert(0, f"… ({len(lines) - 12} earlier lines)")
+                self.post(theme.muted_entry("\n".join(shown)))
         elif outcome == "ran":
             lines = text.count("\n") + 1
             self.post(theme.muted_entry(f"returned {lines} line{'s' if lines != 1 else ''}"))

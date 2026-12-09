@@ -1,22 +1,29 @@
 """Tool registry: schemas, argument validation, permission flow, execution and display."""
 from __future__ import annotations
 
+import asyncio
 import difflib
 import os
+import signal
 import stat
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from rich.text import Text
 
-from . import config, theme
+from . import config, store, theme
 from .permissions import ApprovalRequest, Policy
 from .prompt import neutralise
 
 READ_MAX_LINES = 150
 LIST_MAX_ENTRIES = 200
 WRITE_MAX_EXISTING_BYTES = 1_000_000
+SHELL_TIMEOUT_SECONDS = 30.0
+SHELL_BUFFER_BYTES = 2_000_000
+SHELL_TAIL_LINES = 60
+SHELL_MAX_COMMAND_CHARS = 1000
 QUOTES = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}
 
 
@@ -409,12 +416,97 @@ def edit_file_tool(policy: Policy) -> Tool:
     )
 
 
-def build_toolbox(policy: Policy) -> Toolbox:
+# --- run_shell -----------------------------------------------------------------
+
+async def run_process(argv: List[str], cwd: Path, timeout: float) -> Tuple[str, bytes]:
+    """Run to completion in its own process group; return (status line, last bytes of output)."""
+    environment = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY"}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=str(cwd), env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    except FileNotFoundError:
+        raise ToolFailure("that program is not installed.") from None
+    tail = bytearray()
+
+    async def pump() -> None:
+        while chunk := await proc.stdout.read(65536):
+            tail.extend(chunk)
+            del tail[:-SHELL_BUFFER_BYTES]
+
+    pumping = asyncio.ensure_future(pump())
+    try:
+        await asyncio.wait_for(proc.wait(), timeout)
+        status = f"exit {proc.returncode}"
+    except asyncio.TimeoutError:
+        status = f"timed out after {timeout:g} s"
+    finally:
+        # Also reached when the turn is interrupted: nothing may outlive the call.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        await proc.wait()
+        try:
+            await asyncio.wait_for(pumping, 1.0)
+        except asyncio.TimeoutError:
+            pass
+        proc._transport.close()
+    return status, bytes(tail)
+
+
+def _shell_result(status: str, output: bytes, paths: store.Paths) -> str:
+    text = output.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    tail = "\n".join(lines[-SHELL_TAIL_LINES:])[-config.TOOL_OUTPUT_CAP:]
+    parts = [status]
+    if tail:
+        parts.append(tail)
+    if len(tail) < len(text.rstrip("\n")):
+        spill = store.write_spill(paths, text)
+        parts.append(f"[earlier output not shown; the captured output is saved at {spill}]")
+    return "\n".join(parts)
+
+
+def run_shell_tool(policy: Policy, paths: store.Paths) -> Tool:
+    def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
+        command = args["command"]
+        argv = policy.auto_shell(command)
+
+        async def run() -> str:
+            # A command that passed the read-only rule runs as an argument list, so
+            # nothing in it is expanded. An approved command runs exactly as shown.
+            status, output = await run_process(
+                argv if argv is not None else ["/bin/sh", "-c", command],
+                policy.workspace, SHELL_TIMEOUT_SECONDS)
+            result = _shell_result(status, output, paths)
+            if status.startswith("timed out"):
+                raise ToolFailure(result.replace(status, status + "; partial output below", 1))
+            return result
+
+        if argv is not None:
+            return Prepared("auto", run=run)
+        return Prepared("ask", run=run, request=ApprovalRequest(
+            action="run a shell command", target=command, cwd=str(policy.workspace)))
+
+    return Tool(
+        name="run_shell",
+        description="Run one shell command in the workspace and return its exit code and output.",
+        params={"command": Param(str, True, "The command to run.",
+                                 max_chars=SHELL_MAX_COMMAND_CHARS)},
+        label="EXECUTE",
+        target=lambda args: str(args.get("command", "")),
+        prepare=prepare,
+    )
+
+
+def build_toolbox(policy: Policy, paths: store.Paths) -> Toolbox:
     toolbox = Toolbox()
     toolbox.register(read_file_tool(policy))
     if policy.write_tools:
         toolbox.register(write_file_tool(policy))
         toolbox.register(edit_file_tool(policy))
+        toolbox.register(run_shell_tool(policy, paths))
     else:
         for name in ("write_file", "edit_file", "run_shell"):
             toolbox.mark_offline(name, "start ARES from a project folder, not your home folder")
