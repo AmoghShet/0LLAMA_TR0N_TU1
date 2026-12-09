@@ -23,7 +23,7 @@ def test_normal_turn_survives_brackets(fake, ares_home, workspace):
             text = transcript(app)
             assert app.is_running
             assert "▷ USER  fix arr[i] and close [/code] [bold]" in text
-            assert f"◢ ARES  {FULL}" in text and "▌" not in text
+            assert f"◢ ARES  {FULL}" in text and not any(h.display for h in app.query(".write-head"))
             assert roles(app) == ["user", "assistant"]
             assert app.conv.messages[-1]["content"] == FULL
             assert app.prompt.value == ""
@@ -64,6 +64,7 @@ def test_memory_mid_session_is_a_note_and_prompt_stays_frozen(fake, ares_home, w
             assert any(m["content"] == "[ARES SYSTEM] Memory saved: likes [tron]" for m in sent)
             assert "1. likes [tron]" in transcript(app)
             await app.handle_command("/clear")
+            await pilot.pause(0.6)
             await submit(app, pilot, "third")
             await idle(app, pilot)
             assert "1. likes [tron]" in fake.requests[-1]["messages"][0]["content"]
@@ -104,7 +105,7 @@ def test_interrupt_keeps_partial_or_returns_prompt(fake, ares_home, workspace):
             await idle(app, pilot)
             last = app.conv.messages[-1]
             assert last["role"] == "assistant" and 0 < len(last["content"]) < len(FULL)
-            assert not app.busy and "▌" not in transcript(app)
+            assert not app.busy and not any(h.display for h in app.query(".write-head"))
             assert "HALTED BY USER" in transcript(app)
             await submit(app, pilot, "STALL two")
             await pilot.pause(0.3)
@@ -163,7 +164,7 @@ def test_keys_and_clean_quit(fake, ares_home, workspace):
             await submit(app, pilot, "hi")
             await idle(app, pilot)
             await pilot.press("ctrl+l")
-            await pilot.pause(0.2)
+            await pilot.pause(0.6)
             assert roles(app) == [] and "SESSION DEREZZED" in transcript(app)
             assert "USER" not in transcript(app)
             await pilot.press("ctrl+c")
@@ -316,7 +317,7 @@ def test_tool_step_appears_in_transcript_and_trace(fake, ares_home, workspace):
             await idle(app, pilot)
             text = transcript(app)
             assert f"SCAN ▸ {workspace / 'notes.txt'}" in text
-            assert "returned 3 lines" in text and "◢ ARES  It has two lines." in text
+            assert "1| alpha\n2| beta\n[end of file]" in text and "◢ ARES  It has two lines." in text
             assert roles(app) == ["user", "assistant", "tool", "assistant"]
             assert app.conv.messages[2]["content"] == "1| alpha\n2| beta\n[end of file]"
             sent = fake.requests[0]

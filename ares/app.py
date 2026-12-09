@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -12,7 +13,8 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
+from textual.content import Content
+from textual.widgets import Collapsible, Footer, Input, ListView, Static
 
 from . import agent, config, store, theme
 from .approval import ApprovalScreen
@@ -20,6 +22,7 @@ from .ollama import OllamaClient, OllamaError
 from .permissions import Approval, ApprovalRequest, Policy
 from .prompt import build_system_prompt, harness_note
 from .tools import build_toolbox
+from .widgets import ModelItem, PromptInput, ReplyEntry
 
 BUSY = "ARES is mid-cycle. Press esc to interrupt."
 DISCLAIMER = (
@@ -51,14 +54,8 @@ Keys
 {DISCLAIMER}"""
 
 
-class ModelItem(ListItem):
-    def __init__(self, model_name: str) -> None:
-        super().__init__(Label(Text(model_name)))
-        self.model_name = model_name
-
-
-class PromptInput(Input):
-    pass
+def copy_to_clipboard(text: str) -> None:
+    subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
 
 
 class TranscriptIO:
@@ -66,8 +63,7 @@ class TranscriptIO:
 
     def __init__(self, app: "AresApp") -> None:
         self.app = app
-        self._reply: Optional[Static] = None
-        self._reply_text = ""
+        self._reply: Optional[ReplyEntry] = None
         self._trace = ""
         self.last_reply = ""
 
@@ -84,21 +80,20 @@ class TranscriptIO:
         self.app.trace_text.update(theme.trace_text(self._trace))
 
     def reply(self, text: str) -> None:
-        self._reply_text += text
         if self._reply is None:
-            self._reply = self.app.post(Text())
-        self._reply.update(theme.reply_entry(self._reply_text, streaming=True))
+            self._reply = ReplyEntry()
+            self.app.entries.mount(self._reply)
+        self._reply.write(text)
 
     def close_reply(self) -> None:
         if self._reply is None:
             return
-        if self._reply_text.strip():
-            self._reply.update(theme.reply_entry(self._reply_text.strip(), streaming=False))
-            self.last_reply = self._reply_text.strip()
+        if self._reply.text.strip():
+            self._reply.close()
+            self.last_reply = self._reply.text.strip()
         else:
             self._reply.remove()
         self._reply = None
-        self._reply_text = ""
 
     def reply_rejected(self, reason: str) -> None:
         self.close_reply()
@@ -182,6 +177,8 @@ class AresApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
+        self.register_theme(theme.ARES_THEME)
+        self.theme = theme.ARES_THEME.name
         self.entries = self.query_one("#chat-entries", Vertical)
         self.chat_log = self.query_one("#chat-log", VerticalScroll)
         self.trace_log = self.query_one("#trace-log", VerticalScroll)
@@ -203,6 +200,10 @@ class AresApp(App):
         self.set_interval(1.0, self._sample_stats)
         self._glyph_timer = self.set_interval(0.12, self._tick_glyph, pause=True)
         self.rescan()
+
+    def on_resize(self) -> None:
+        if getattr(self, "identity", None) is not None:
+            self.refresh_header()
 
     async def on_unmount(self) -> None:
         await self.client.aclose()
@@ -254,19 +255,25 @@ class AresApp(App):
         elif call.name == "run_shell" and outcome in ("ran", "failed"):
             status, _, output = text.partition("\n")
             self.post(theme.outcome_entry(status.upper()))
-            if output:
-                lines = output.splitlines()
-                shown = lines[-12:]
-                if len(lines) > 12:
-                    shown.insert(0, f"… ({len(lines) - 12} earlier lines)")
-                self.post(theme.muted_entry("\n".join(shown)))
+            self._post_output(output)
         elif outcome == "ran":
-            lines = text.count("\n") + 1
-            self.post(theme.muted_entry(f"returned {lines} line{'s' if lines != 1 else ''}"))
+            self._post_output(text)
         elif outcome == "failed":
             self.post(theme.muted_entry(text))
         else:
             self.post(theme.muted_entry(f"not run — {text}"))
+
+    def _post_output(self, output: str) -> None:
+        """Short output inline; longer output folded away under its size."""
+        if not output:
+            return
+        lines = output.count("\n") + 1
+        if lines <= 3:
+            self.post(theme.muted_entry(output))
+            return
+        self.entries.mount(Collapsible(
+            Static(theme.muted_entry(output)), title=Content(f"output · {lines} lines"),
+            collapsed=True))
 
     async def ask_approval(self, request: ApprovalRequest) -> Approval:
         screen = ApprovalScreen(request)
@@ -289,8 +296,12 @@ class AresApp(App):
             value = self.think()
             if value is not None:
                 think = f"think {'on' if value else 'off'}" + (" (locked)" if profile.locked else "")
-        sector = "sector " + self._short_path(self.workspace)
-        self.identity.update(theme.identity_line(module, tools, think, sector))
+        sector = self._short_path(self.workspace)
+        if len(sector) > 36:
+            sector = "…/" + self.workspace.name
+        width = self.identity.size.width or 80
+        self.identity.update(
+            theme.identity_line(module, [tools, think, "sector " + sector], width))
         self.refresh_activity()
 
     def refresh_activity(self) -> None:
@@ -334,7 +345,7 @@ class AresApp(App):
             self.fault(f"Ollama not reachable at {self.client.base_url}: {exc}",
                        "Start it with: ollama serve   then /rescan")
             return
-        self.system(f"SCAN      ollama at {self.client.base_url} … ok")
+        self.post(theme.boot_entry("SCAN", f"ollama at {self.client.base_url} … ok"))
         if not models:
             self.fault("No modules installed.", "Pull one with: ollama pull " + config.RECOMMENDED_MODEL)
             return
@@ -344,12 +355,13 @@ class AresApp(App):
         if self.active_model not in models:
             self.active_model = models[0]
         self.model_list.index = models.index(self.active_model)
-        self.system(f"TRACK     modules found … {len(models)}")
-        self.system(f"CONNECT   permanence records … {len(self.state.memories)}")
+        self.post(theme.boot_entry("TRACK", f"modules found … {len(models)}"))
+        self.post(theme.boot_entry("CONNECT", f"permanence records … {len(self.state.memories)}"))
         await self._activate(self.active_model, previous=None)
         tools = ", ".join(self.toolbox.names()) or "none"
-        self.system(f"POPULATE  module {self.active_model} · sector "
-                    f"{self._short_path(self.workspace)} · tools: {tools}")
+        self.post(theme.boot_entry(
+            "POPULATE", f"module {self.active_model} · sector "
+            f"{self._short_path(self.workspace)} · tools: {tools}"))
         profile = self.profile()
         if profile and not profile.tools and config.RECOMMENDED_MODEL in models:
             self.system(f"This module cannot use tools. Recommended: /switch model "
@@ -464,9 +476,11 @@ class AresApp(App):
         # Jump back to the newest entry if the user had scrolled up.
         self.chat_log.anchor()
         if text.startswith("/"):
+            self.prompt.remember(text)
             event.input.value = ""
             await self.handle_command(text)
-        elif self.start_turn(text):
+        elif self.start_turn(self.prompt.expand(text)):
+            self.prompt.remember(text)
             event.input.value = ""
 
     # --- actions ---------------------------------------------------------
@@ -485,11 +499,37 @@ class AresApp(App):
         if self.busy:
             self.system(BUSY)
             return
-        self.entries.remove_children()
-        self.io.reset_trace()
-        self.conv = self._new_conversation()
-        self.system("SESSION DEREZZED — permanence kept")
-        self.refresh_header()
+        self.busy = True
+        self.clear_session()
+
+    @work(exclusive=True, group="clear")
+    async def clear_session(self) -> None:
+        try:
+            plain = self._visible_plain()
+            await self.entries.remove_children()
+            if plain:
+                ghost = Static()
+                await self.entries.mount(ghost)
+                for glyph in theme.DEREZ_FRAMES:
+                    ghost.update(theme.derez_frame(plain, glyph))
+                    await asyncio.sleep(0.06)
+                await ghost.remove()
+            self.io.reset_trace()
+            self.conv = self._new_conversation()
+        finally:
+            self.busy = False
+        if not self.closing:
+            self.system("SESSION DEREZZED — permanence kept")
+            self.refresh_header()
+
+    def _visible_plain(self) -> str:
+        lines: List[str] = []
+        for entry in self.entries.children:
+            if isinstance(entry, ReplyEntry):
+                lines.extend(("◢ ARES  " + entry.text.strip()).splitlines())
+            elif isinstance(entry, Static):
+                lines.extend(getattr(entry.content, "plain", "").splitlines())
+        return "\n".join(lines[-max(self.chat_log.size.height, 1):])
 
     async def action_quit(self) -> None:
         self.closing = True
@@ -532,6 +572,8 @@ class AresApp(App):
             self.system("TRACE HIDDEN" if not self.trace_log.display else "TRACE VISIBLE")
         elif cmd == "tools":
             self._command_tools()
+        elif cmd == "copy":
+            self._command_copy()
         elif cmd == "web":
             self.system("UPLINK OFFLINE — web search is not built yet")
         elif cmd in ("remember", "rem"):
@@ -550,6 +592,17 @@ class AresApp(App):
             self._command_system(arg)
         else:
             self.system(f"Unknown command: /{cmd}   (/help lists commands)")
+
+    def _command_copy(self) -> None:
+        if not self.io.last_reply:
+            self.system("Nothing to copy yet.")
+            return
+        try:
+            copy_to_clipboard(self.io.last_reply)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            self.fault(f"Copy failed: {exc}")
+            return
+        self.system("Last reply copied.")
 
     def _command_switch(self, arg: str) -> None:
         tokens = arg.split(maxsplit=1)

@@ -4,10 +4,11 @@ import asyncio
 import time
 from pathlib import Path
 
-from textual.widgets import Static
+from textual.widgets import Collapsible
 
 from ares import store
 from ares.app import AresApp
+from ares.widgets import ReplyEntry
 from tests.fake_ollama import ANSWER
 
 FULL = "".join(ANSWER)
@@ -17,9 +18,17 @@ def make_app(url: str, home: Path, workspace: Path, **kwargs) -> AresApp:
     return AresApp(paths=store.Paths(home), base_url=url, workspace=workspace, **kwargs)
 
 
+def entry_text(widget) -> str:
+    if isinstance(widget, ReplyEntry):
+        return "◢ ARES  " + widget.text.strip()
+    if isinstance(widget, Collapsible):
+        body = widget.query("Contents Static").first()
+        return f"[{widget.title}]\n{body.content.plain}"
+    return getattr(widget.content, "plain", str(widget.content))
+
+
 def transcript(app: AresApp) -> str:
-    return "\n".join(getattr(w.content, "plain", str(w.content))
-                     for w in app.query_one("#chat-entries").query(Static))
+    return "\n".join(entry_text(w) for w in app.entries.children)
 
 
 def roles(app: AresApp) -> list:

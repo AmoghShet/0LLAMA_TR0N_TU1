@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from rich.text import Text
+from textual.theme import Theme
 
 BG = "#050507"
 FRAME = "#7f1d1d"
@@ -16,7 +17,14 @@ AMBER = "#facc15"
 
 PALETTE = {BG, FRAME, FRAME_FOCUS, RED, HOT, BODY, MUTED, USER, PERMANENCE, AMBER}
 
+# Everything Textual colours by itself (links, tables, quote bars) comes from this theme.
+ARES_THEME = Theme(
+    name="ares", primary=RED, secondary=FRAME_FOCUS, accent=RED, foreground=BODY,
+    background=BG, surface=BG, panel=BG, warning=AMBER, error=RED, success=BODY, dark=True,
+)
+
 ACTIVITY_GLYPHS = "◢◣◤◥"
+DEREZ_FRAMES = "█▓▒░"
 WRITE_HEAD = "▌"
 
 
@@ -64,6 +72,14 @@ def outcome_entry(label: str, detail: str = "") -> Text:
     return entry
 
 
+def boot_entry(stage: str, detail: str) -> Text:
+    return Text.assemble((f"{stage:<9}", f"bold {RED}"), (visible(detail), MUTED))
+
+
+def derez_frame(plain: str, glyph: str) -> Text:
+    return Text("".join(c if c.isspace() else glyph for c in plain), style=FRAME)
+
+
 def permanence_entry(text: str) -> Text:
     return Text.assemble(("◇ ", PERMANENCE), (visible(text), PERMANENCE))
 
@@ -95,12 +111,16 @@ def diff_text(diff: str) -> Text:
     return text
 
 
-def identity_line(module: str, tools: str, think: str, sector: str) -> Text:
+def identity_line(module: str, parts: list, width: int) -> Text:
+    """Module first; further parts are added left to right only while they fit."""
     line = Text.assemble(("◢ ARES", f"bold {RED}"), (" ─ module ", MUTED), (module, f"bold {BODY}"))
-    for part in (tools, think, sector):
-        if part:
-            line.append(" ─ ", style=MUTED)
-            line.append(part, style=MUTED)
+    for part in parts:
+        if not part:
+            continue
+        if line.cell_len + 3 + len(part) > width:
+            break
+        line.append(" ─ ", style=MUTED)
+        line.append(part, style=MUTED)
     return line
 
 
@@ -165,6 +185,71 @@ Screen {{
     color: {BODY};
 }}
 #prompt-input:focus {{ border: solid {FRAME_FOCUS}; }}
+Input > .input--placeholder, Input > .input--suggestion {{ color: {MUTED}; }}
+Input > .input--cursor {{ background: {BODY}; color: {BG}; }}
+Input > .input--selection {{ background: {FRAME}; color: {PERMANENCE}; }}
+.reply {{ height: auto; }}
+.reply-row {{ height: auto; }}
+.reply-label {{ width: 8; }}
+.write-head {{ height: 1; padding-left: 8; }}
+ReplyMarkdown {{
+    width: 1fr;
+    height: auto;
+    margin: 0;
+    padding: 0;
+    background: {BG};
+    color: {BODY};
+}}
+ReplyMarkdown, ReplyMarkdown * {{
+    link-color: {USER};
+    link-background: {BG};
+    link-style: underline;
+    link-color-hover: {USER};
+    link-background-hover: {BG};
+    link-style-hover: bold underline;
+}}
+ReplyMarkdown > * {{ margin: 0; }}
+ReplyMarkdown MarkdownParagraph, ReplyMarkdown MarkdownBulletList,
+ReplyMarkdown MarkdownOrderedList {{ margin: 0; color: {BODY}; }}
+ReplyMarkdown MarkdownH1, ReplyMarkdown MarkdownH2, ReplyMarkdown MarkdownH3,
+ReplyMarkdown MarkdownH4, ReplyMarkdown MarkdownH5, ReplyMarkdown MarkdownH6 {{
+    color: {RED};
+    background: {BG};
+    text-style: bold;
+    content-align: left middle;
+    border: none;
+    margin: 0;
+    padding: 0;
+}}
+ReplyMarkdown MarkdownFence {{
+    background: {BG};
+    color: {BODY};
+    border: solid {FRAME};
+    margin: 0;
+}}
+ReplyMarkdown MarkdownFence > Label {{ padding: 0 1; }}
+ReplyMarkdown MarkdownBullet {{ color: {RED}; }}
+ReplyMarkdown MarkdownBlockQuote {{
+    background: {BG};
+    color: {MUTED};
+    border-left: outer {FRAME};
+    margin: 0;
+}}
+ReplyMarkdown MarkdownTable {{ background: {BG}; color: {BODY}; }}
+ReplyMarkdown MarkdownHorizontalRule {{ color: {FRAME}; }}
+ReplyMarkdown .code_inline {{ color: {PERMANENCE}; background: {BG}; }}
+ReplyMarkdown .em {{ text-style: italic; }}
+ReplyMarkdown .strong {{ text-style: bold; }}
+Collapsible {{
+    background: {BG};
+    border: none;
+    padding: 0;
+    margin: 0;
+    height: auto;
+}}
+CollapsibleTitle {{ color: {MUTED}; background: {BG}; padding: 0; }}
+CollapsibleTitle:hover, CollapsibleTitle:focus {{ color: {BODY}; background: {BG}; }}
+Collapsible > Contents {{ padding: 0 0 0 2; height: auto; }}
 ApprovalScreen {{ align: center middle; background: {BG} 60%; }}
 #approval {{
     width: 80%;

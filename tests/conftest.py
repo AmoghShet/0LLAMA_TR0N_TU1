@@ -40,3 +40,13 @@ def fake():
     server = FakeOllama()
     yield server
     server.close()
+
+
+@pytest.fixture(autouse=True)
+def clipboard(monkeypatch):
+    """Nothing in a test run may touch the real clipboard."""
+    copied = []
+    import ares.app
+
+    monkeypatch.setattr(ares.app, "copy_to_clipboard", copied.append)
+    return copied
