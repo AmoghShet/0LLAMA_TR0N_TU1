@@ -13,7 +13,7 @@ from tests.helpers import idle, make_app, run, submit, transcript
 
 SIZE = (120, 40)
 MARKDOWN = (
-    "Use List<int> here.\n\n- first item\n- second item\n\n```python\ndef f(x):\n"
+    "Use List<int> here, in notes.md.\n\n- first item\n- second item\n\n```python\ndef f(x):\n"
     "    return 'str' + str(1)  # note\n```\n\n> a quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
     "Inline `code` and [a link](https://example.com)."
 )
@@ -73,6 +73,8 @@ def test_markdown_reply_keeps_every_character(fake, ares_home, workspace):
         assert entry.text == MARKDOWN and not entry._head.display
         rendered = "\n".join(str(w.content) for w in entry.query("MarkdownParagraph, MarkdownFence Label"))
         assert "List<int>" in rendered and "return 'str' + str(1)  # note" in rendered
+        first = entry.query("MarkdownParagraph").first().content
+        assert "notes.md" in first.plain and not any("link" in str(span.style) for span in first.spans)
         assert len(entry.query("MarkdownFence")) == 1 and len(entry.query("MarkdownBullet")) == 2
         assert entry._body._open_links is False
     scenario(fake, ares_home, workspace, steps, [text_reply(MARKDOWN)])
@@ -147,7 +149,7 @@ def test_trace_tools_rescan_and_copy_commands(fake, ares_home, workspace, clipbo
         await app.handle_command("/tools")
         text = transcript(app)
         assert f"Workspace: {workspace}" in text and "run_shell: online" in text
-        assert "Module qwen3.5:4b (profiled): recommended" in text
+        assert "Module qwen3.5:4b (profiled): best at staying in character" in text
         fake.models.append("new-module:1b")
         await app.handle_command("/rescan")
         await pilot.pause(0.4)

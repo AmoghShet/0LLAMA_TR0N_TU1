@@ -5,6 +5,9 @@ from typing import List, Optional
 
 DEFAULT_BASE_URL = "http://localhost:11434"
 RECOMMENDED_MODEL = "qwen3.5:4b"
+# In this harness's own evals (evals/RESULTS.md) the recommended module stays in character
+# best, while this one completes more tool tasks. The boot hint names both.
+TASK_MODEL = "ibm/granite4:3b-h"
 SPEECH_MODEL = "phonon:31m-en"
 SPEECH_SAMPLE_RATE = 24000
 VOICE_FX = "light"
@@ -31,8 +34,13 @@ class Profile:
 
 
 PROFILES = {
-    "qwen3.5:4b": Profile(True, False, note="recommended"),
-    "ibm/granite4:3b-h": Profile(True, None, note="no reasoning mode"),
+    "qwen3.5:4b": Profile(
+        True, False,
+        note="best at staying in character; often writes compound commands that need approval",
+    ),
+    "ibm/granite4:3b-h": Profile(
+        True, None, note="most reliable at tool tasks in the evals; plainer voice; no reasoning mode",
+    ),
     "lfm3:1.7b": Profile(
         True,
         False,

@@ -39,8 +39,9 @@ class ReplyMarkdown(Markdown):
 
 
 def _parser() -> MarkdownIt:
-    # Raw HTML off: otherwise "List<int>" in prose loses "<int>".
-    return MarkdownIt("gfm-like").disable(["html_block", "html_inline"])
+    # Raw HTML off: otherwise "List<int>" in prose loses "<int>". Auto-linking off:
+    # otherwise a file name such as "notes.md" is drawn as a web link.
+    return MarkdownIt("gfm-like").disable(["html_block", "html_inline", "linkify"])
 
 
 class ReplyEntry(Vertical):

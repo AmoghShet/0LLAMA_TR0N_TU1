@@ -421,9 +421,12 @@ class AresApp(App):
         if not self.policy.write_tools:
             self.system("write and execute tools offline — start ARES from a project folder")
         profile = self.profile()
-        if profile and not profile.tools and config.RECOMMENDED_MODEL in models:
-            self.system(f"This module cannot use tools. Recommended: /switch model "
-                        f"{config.RECOMMENDED_MODEL}")
+        if profile and not profile.tools:
+            options = [f"/switch model {name} ({why})" for name, why in (
+                (config.TASK_MODEL, "most reliable at tasks"),
+                (config.RECOMMENDED_MODEL, "best in character")) if name in models]
+            if options:
+                self.system("This module cannot use tools. Try " + " or ".join(options) + ".")
 
     async def _activate(self, model: str, *, previous: Optional[str]) -> None:
         """Make `model` the active module: profile, memory hygiene, saved choice."""
