@@ -1,20 +1,23 @@
-"""Web search (hosted) and page fetch (local). The only code that sends anything off the machine."""
+"""Web search (Tavily, DuckDuckGo behind it) and page fetch. The only code that sends anything off the machine."""
 from __future__ import annotations
 
 import asyncio
 import ipaddress
+import os
 import re
 import socket
 from dataclasses import dataclass
 from html.parser import HTMLParser
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-SEARCH_URL = "https://ollama.com/api/web_search"
-SEARCH_PROVIDER = "ollama.com"
-SEARCH_TIMEOUT_SECONDS = 15.0
+TAVILY_URL = "https://api.tavily.com/search"
+TAVILY = "Tavily"
+BACKUP = "DuckDuckGo"
+KEY_VARIABLE = "TAVILY_API_KEY"
+SEARCH_TIMEOUT_SECONDS = 10.0
 FETCH_DEADLINE_SECONDS = 20.0
 FETCH_MAX_BYTES = 2_000_000
 FETCH_MAX_REDIRECTS = 5
@@ -40,30 +43,88 @@ def urls_in(text: str) -> List[str]:
     return [url.rstrip(".,;:!?") for url in URL_PATTERN.findall(text)]
 
 
-async def search(query: str, key: str) -> List[Result]:
+@dataclass
+class Found:
+    provider: str
+    results: List[Result]
+    backup_reason: str = ""  # why the backup answered; empty when Tavily did
+
+    def header(self) -> str:
+        """One line for the User and the module: who answered, and why the backup if it did."""
+        if not self.backup_reason:
+            return f"[search answered by {self.provider}]"
+        return f"[search answered by {self.provider} (backup) — {TAVILY}: {self.backup_reason}]"
+
+
+def _snippet(text: Any) -> str:
+    return " ".join(str(text or "").split())[:SNIPPET_CHARS]
+
+
+async def _tavily(query: str, key: str) -> List[Result]:
     try:
         async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS, transport=TRANSPORT) as http:
-            resp = await http.post(
-                SEARCH_URL, json={"query": query, "max_results": 5},
-                headers={"Authorization": f"Bearer {key}"},
-            )
+            resp = await http.post(TAVILY_URL, json={"query": query, "max_results": 5},
+                                   headers={"Authorization": f"Bearer {key}"})
+    except httpx.TimeoutException:
+        raise WebError(f"timed out after {SEARCH_TIMEOUT_SECONDS:.0f} s") from None
     except httpx.HTTPError as exc:
-        raise WebError(f"the search service could not be reached ({type(exc).__name__}).") from None
+        raise WebError(f"unreachable ({type(exc).__name__})") from None
     if resp.status_code in (401, 403):
-        raise WebError("the search key was rejected. The User must check OLLAMA_API_KEY.")
+        raise WebError(f"key rejected (HTTP {resp.status_code}) — check {KEY_VARIABLE}")
     if resp.status_code == 429:
-        raise WebError("the search service is rate-limiting. Wait before searching again.")
+        raise WebError("rate-limited (HTTP 429)")
+    if resp.status_code in (432, 433):
+        raise WebError(f"plan allowance used up (HTTP {resp.status_code})")
     if resp.is_error:
-        raise WebError(f"the search service returned HTTP {resp.status_code}.")
+        raise WebError(f"HTTP {resp.status_code}")
     try:
-        results = resp.json().get("results") or []
-        return [
-            Result(str(r.get("title") or ""), str(r.get("url") or ""),
-                   " ".join(str(r.get("content") or "").split())[:SNIPPET_CHARS])
-            for r in results[:5] if r.get("url")
-        ]
+        return [Result(str(r.get("title") or ""), str(r.get("url") or ""), _snippet(r.get("content")))
+                for r in (resp.json().get("results") or [])[:5] if r.get("url")]
     except (ValueError, AttributeError, TypeError):
-        raise WebError("the search service sent a reply that could not be read.") from None
+        raise WebError("unreadable reply") from None
+
+
+def ddgs_text(query: str) -> List[Dict[str, Any]]:
+    """Blocking. The library is imported here so the app starts without paying for it."""
+    from ddgs import DDGS
+
+    return DDGS(timeout=int(SEARCH_TIMEOUT_SECONDS)).text(query, max_results=5)
+
+
+async def _backup(query: str) -> List[Result]:
+    try:
+        rows = await asyncio.wait_for(asyncio.to_thread(ddgs_text, query), SEARCH_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        raise WebError(f"timed out after {SEARCH_TIMEOUT_SECONDS:.0f} s") from None
+    except Exception as exc:  # noqa: BLE001 - the library raises its own types; the name is enough
+        raise WebError(f"{type(exc).__name__}: {exc}"[:160]) from None
+    try:
+        return [Result(str(r.get("title") or ""), str(r.get("href") or ""), _snippet(r.get("body")))
+                for r in rows[:5] if r.get("href")]
+    except (AttributeError, TypeError):
+        raise WebError("unreadable reply") from None
+
+
+async def search(query: str) -> Found:
+    """Tavily when its key is set; DuckDuckGo when Tavily is missing or fails for any reason."""
+    key = os.environ.get(KEY_VARIABLE)
+    if key:
+        try:
+            return Found(TAVILY, await _tavily(query, key))
+        except WebError as error:
+            reason = str(error)
+    else:
+        reason = f"{KEY_VARIABLE} is not set"
+    try:
+        return Found(BACKUP, await _backup(query), reason)
+    except WebError as error:
+        raise WebError(f"web search failed. {TAVILY}: {reason}. {BACKUP}: {error}.") from None
+
+
+def providers_line() -> str:
+    if os.environ.get(KEY_VARIABLE):
+        return f"uplink {TAVILY} + {BACKUP} backup"
+    return f"uplink {BACKUP} only — set {KEY_VARIABLE} for {TAVILY}"
 
 
 def format_results(results: List[Result]) -> str:

@@ -378,3 +378,20 @@ def test_only_typed_addresses_are_marked_seen():
                        client=ScriptedClient(text_reply("ok")), toolbox=ScriptedToolbox(),
                        io=RecordingIO(), typed="question about https://typed.example/page"))
     assert conv.seen_urls == {"https://typed.example/page"}
+
+
+def test_steps_record_load_and_prompt_eval_time():
+    """V2.1 W8: a reload or a lost prompt cache shows in the trace as load / prompt_eval time."""
+    class Trace:
+        def __init__(self):
+            self.events = []
+
+        def write(self, kind, **fields):
+            self.events.append((kind, fields))
+
+    done = dict(done_chunk(), load_duration=5_540_000_000, prompt_eval_duration=8_490_000_000)
+    conv = agent.Conversation("SYS", "SYS+TOOLS", Trace())
+    go(conv, ScriptedClient([{"message": {"role": "assistant", "content": "ok"}}, done]))
+    step = next(fields for kind, fields in conv.trace.events if kind == "step")
+    assert step["load_seconds"] == 5.54 and step["prompt_eval_seconds"] == 8.49
+    assert conv.last_usage.load_seconds == 5.54

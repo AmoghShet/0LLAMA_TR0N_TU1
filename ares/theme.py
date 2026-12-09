@@ -14,8 +14,14 @@ MUTED = "#9ca3af"
 USER = "#7dd3fc"
 PERMANENCE = "#f2f7ff"
 AMBER = "#facc15"
+SURFACE = "#0c1218"  # the User's block: one step raised from BG, cool like the User colour
 
-PALETTE = {BG, FRAME, FRAME_FOCUS, RED, HOT, BODY, MUTED, USER, PERMANENCE, AMBER}
+SURFACE_ARES = "#1f0d10"  # ARES's reply panel: one step raised from BG, warm
+VIOLET = "#b48cff"  # UPLINK: everything that came from outside the machine (never near USER)
+STEP_RED = "#dc4b42"  # machinery labels; FRAME_FOCUS is under 4.5:1 contrast as text
+
+PALETTE = {BG, FRAME, FRAME_FOCUS, RED, HOT, BODY, MUTED, USER, PERMANENCE, AMBER, SURFACE,
+           SURFACE_ARES, VIOLET, STEP_RED}
 
 # Everything Textual colours by itself (links, tables, quote bars) comes from this theme.
 ARES_THEME = Theme(
@@ -24,6 +30,16 @@ ARES_THEME = Theme(
 )
 
 ACTIVITY_GLYPHS = "◢◣◤◥"
+# Version 1's word art, verbatim, with its side labels (None: no label on that row).
+WORD_ART = (
+    (" ░▒▓████▓▒░░▒▓▓▒░    ░▒▓▓▒░░▒▓▓▒░ ", None),
+    ("░▒▓▓▒░░▒▓█▒░▒▓▓▒░    ░▒▓▓▒░░▒▓▓▒░", "ARES CORE"),
+    ("░▒█▓▒░     ░▒▓▓▒░    ░▒▓▓▒░░▒▓▓▒░", "online"),
+    ("░▒█▓▒░░▒▓▓▒░▒▓▓▒░    ░▒▓▓▒░░▒▓▓▒░", "local grid"),
+    (" ░▒▓████▓▒░░▒▓██████▓▒░▒▓████▓▒░", None),
+)
+WORD_ART_WIDTH = max(len(art) for art, _ in WORD_ART)
+WORD_ART_LABELLED_WIDTH = WORD_ART_WIDTH + 4 + max(len(label or "") for _, label in WORD_ART)
 DEREZ_FRAMES = "█▓▒░"
 WRITE_HEAD = "▌"
 
@@ -66,18 +82,42 @@ def reply_entry(text: str, *, streaming: bool) -> Text:
 
 
 def tool_entry(label: str, target: str) -> Text:
-    return Text.assemble((label, f"bold {RED}"), (" ▸ ", MUTED), (visible(target), BODY))
+    colour = VIOLET if label == "UPLINK" else STEP_RED
+    return Text.assemble((label, colour), (" ▸ ", MUTED), (visible(target), MUTED))
 
 
 def outcome_entry(label: str, detail: str = "") -> Text:
-    entry = Text(label, style=f"bold {RED}")
-    if detail:
-        entry.append("  " + visible(detail), style=MUTED)
-    return entry
+    return Text.assemble((label, STEP_RED), ("  " + visible(detail) if detail else "", MUTED))
+
+
+def failed_entry(label: str, detail: str = "") -> Text:
+    return Text.assemble(("✕ " + label, f"bold {AMBER}"),
+                         ("  " + visible(detail) if detail else "", MUTED))
+
+
+def backup_entry(detail: str) -> Text:
+    return Text.assemble(("▲ BACKUP", f"bold {AMBER}"), ("  " + visible(detail), AMBER))
+
+
+def compact_entry(before: int, after: int, seconds: float, summary: str) -> Text:
+    return Text.assemble(
+        ("◇ COMPACTED", f"bold {PERMANENCE}"),
+        (f"  about {before / 1000:.1f}k → {after / 1000:.1f}k tokens · {seconds:.0f} s · "
+         "summary written by the module; check it\n", MUTED),
+        (visible(summary), BODY))
 
 
 def boot_entry(stage: str, detail: str) -> Text:
-    return Text.assemble((f"{stage:<9}", f"bold {RED}"), (visible(detail), MUTED))
+    return Text.assemble((f"{stage:<9}", STEP_RED), (visible(detail), MUTED))
+
+
+def word_art(labels: bool) -> Text:
+    text = Text()
+    for i, (art, label) in enumerate(WORD_ART):
+        text.append(("\n" if i else "") + art, style=FRAME)
+        if labels and label:
+            text.append(" " * (WORD_ART_WIDTH - len(art) + 4) + label, style=HOT)
+    return text
 
 
 def derez_frame(plain: str, glyph: str) -> Text:
@@ -88,21 +128,38 @@ def permanence_entry(text: str) -> Text:
     return Text.assemble(("◇ ", PERMANENCE), (visible(text), PERMANENCE))
 
 
-def trace_text(reasoning: str) -> Text:
-    return Text.assemble(
-        ("⋯ TRACE", f"bold {RED}"), ("  model reasoning — unverified\n", MUTED),
-        (visible(reasoning), MUTED),
-    )
+def trace_text(note: str, body: Text) -> Text:
+    """`note` says what the pane holds (or why nothing reasons); `body` is this turn's trace."""
+    return Text.assemble(("⋯ TRACE", f"bold {RED}"), ("  " + note + "\n", MUTED), body)
 
 
-def context_meter(used: int, total: int, hot: bool) -> Text:
-    cells = 8
-    filled = min(cells, round(cells * used / total)) if total else 0
-    colour = HOT if hot else MUTED
-    return Text.assemble(
-        ("ctx ", MUTED), ("▰" * filled + "▱" * (cells - filled), colour),
-        (f" {used / 1000:.1f}k/{total / 1000:.1f}k", colour),
-    )
+def trace_reasoning(text: str) -> Text:
+    return Text(visible(text), style=MUTED)
+
+
+def trace_step(label: str, target: str) -> Text:
+    colour = VIOLET if label == "UPLINK" else STEP_RED
+    return Text.assemble(("\n▸ ", colour), (label, f"bold {colour}"), " ",
+                         (visible(target), BODY))
+
+
+def trace_outcome(outcome: str) -> Text:
+    return Text(f" · {outcome}", style=MUTED if outcome == "ok" else AMBER)
+
+
+def context_meter(used: int, total: int, masking: bool) -> Text:
+    """Its own segment; the bar's colour is the level, amber once masking starts."""
+    cells = 12
+    share = used / total if total else 0.0
+    filled = min(cells, round(cells * share))
+    colour = AMBER if masking else HOT if share > 0.5 else BODY
+    gauge = Text.assemble(
+        ("CONTEXT ", f"bold {RED}"), ("█" * filled, colour), ("░" * (cells - filled), FRAME),
+        (f" {share:.0%}", f"bold {colour}"), (f"  {used / 1000:.1f}k/{total / 1000:.1f}k", BODY))
+    if masking:
+        gauge.append("  /compact frees room", style=AMBER)
+    return gauge
+
 
 
 def diff_text(diff: str) -> Text:
@@ -124,7 +181,7 @@ def sector_part(sector: str, read_only: bool) -> Text:
 
 def identity_line(module: str, parts: list, width: int) -> Text:
     """Module first; further parts (str or Text) are added left to right only while they fit."""
-    line = Text.assemble(("◢ ARES", f"bold {RED}"), (" ─ module ", MUTED), (module, f"bold {BODY}"))
+    line = Text.assemble(("ARES MODULE:", f"bold {HOT}"), " ", (module, f"bold {BODY}"))
     for part in parts:
         if not part:
             continue
@@ -164,6 +221,7 @@ Screen {{
 }}
 #model-list > ListItem {{ background: {BG}; color: {BODY}; }}
 #model-list > ListItem.-highlight {{ background: {FRAME}; color: {PERMANENCE}; }}
+.section-title {{ color: {HOT}; text-style: bold; }}
 #help-text {{ color: {MUTED}; margin-top: 1; }}
 #identity {{ height: 1; }}
 #activity {{ height: 1; margin-bottom: 1; }}
@@ -172,14 +230,18 @@ Screen {{
     border: solid {FRAME};
     border-title-color: {RED};
     padding: 0 1;
-    scrollbar-color: {FRAME};
-    scrollbar-color-hover: {FRAME_FOCUS};
-    scrollbar-color-active: {RED};
+}}
+/* Scrollbars everywhere: one column, dim, never brighter than the frame. */
+* {{
+    scrollbar-size-vertical: 1;
+    scrollbar-size-horizontal: 1;
+    scrollbar-color: {FRAME} 70%;
+    scrollbar-color-hover: {FRAME};
+    scrollbar-color-active: {FRAME_FOCUS};
     scrollbar-background: {BG};
     scrollbar-background-hover: {BG};
     scrollbar-background-active: {BG};
     scrollbar-corner-color: {BG};
-    scrollbar-size-vertical: 1;
 }}
 #chat-log:focus, #trace-log:focus, #model-list:focus {{ border: solid {FRAME_FOCUS}; }}
 #chat-log {{ height: 1fr; }}
@@ -197,27 +259,44 @@ Screen {{
     color: {BODY};
 }}
 #prompt-input:focus {{ border: solid {FRAME_FOCUS}; }}
+#prompt-input.-receiving {{ border: solid {HOT}; }}
 Input > .input--placeholder, Input > .input--suggestion {{ color: {MUTED}; }}
 Input > .input--cursor {{ background: {BODY}; color: {BG}; }}
 Input > .input--selection {{ background: {FRAME}; color: {PERMANENCE}; }}
+.user-entry {{
+    margin-top: 1;
+    border-left: outer {USER};
+    background: {SURFACE};
+    padding: 0 1;
+}}
+/* Machinery sits deeper than the reply, behind a thin gutter; web steps in violet. */
+.step {{ margin-left: 4; border-left: solid {FRAME}; padding-left: 1; }}
+.step.uplink {{ border-left: solid {VIOLET}; }}
+.step.stats {{ border-left: none; padding-left: 2; color: {MUTED}; }}
 .reply {{ height: auto; }}
-.reply-row {{ height: auto; }}
-.reply-label {{ width: 8; }}
-.write-head {{ height: 1; padding-left: 8; }}
+.reply-label {{ height: 1; }}
+.reply-body {{
+    height: auto;
+    margin-left: 2;
+    border-left: outer {RED};
+    background: {SURFACE_ARES};
+    padding: 0 1;
+}}
+.write-head {{ height: 1; background: {SURFACE_ARES}; }}
 ReplyMarkdown {{
     width: 1fr;
     height: auto;
     margin: 0;
     padding: 0;
-    background: {BG};
+    background: {SURFACE_ARES};
     color: {BODY};
 }}
 ReplyMarkdown, ReplyMarkdown * {{
-    link-color: {USER};
-    link-background: {BG};
+    link-color: {VIOLET};
+    link-background: {SURFACE_ARES};
     link-style: underline;
-    link-color-hover: {USER};
-    link-background-hover: {BG};
+    link-color-hover: {VIOLET};
+    link-background-hover: {SURFACE_ARES};
     link-style-hover: bold underline;
 }}
 ReplyMarkdown > * {{ margin: 0; }}
@@ -226,7 +305,7 @@ ReplyMarkdown MarkdownOrderedList {{ margin: 0; color: {BODY}; }}
 ReplyMarkdown MarkdownH1, ReplyMarkdown MarkdownH2, ReplyMarkdown MarkdownH3,
 ReplyMarkdown MarkdownH4, ReplyMarkdown MarkdownH5, ReplyMarkdown MarkdownH6 {{
     color: {RED};
-    background: {BG};
+    background: {SURFACE_ARES};
     text-style: bold;
     content-align: left middle;
     border: none;
@@ -234,24 +313,31 @@ ReplyMarkdown MarkdownH4, ReplyMarkdown MarkdownH5, ReplyMarkdown MarkdownH6 {{
     padding: 0;
 }}
 ReplyMarkdown MarkdownFence {{
-    background: {BG};
+    background: {SURFACE_ARES};
     color: {BODY};
     border: solid {FRAME};
     margin: 0;
 }}
 ReplyMarkdown MarkdownFence > Label {{ padding: 0 1; }}
+ReplyMarkdown MarkdownFence {{
+    scrollbar-color: {FRAME} 50%;
+    scrollbar-background: {SURFACE_ARES};
+    scrollbar-background-hover: {SURFACE_ARES};
+    scrollbar-background-active: {SURFACE_ARES};
+}}
 ReplyMarkdown MarkdownBullet {{ color: {RED}; }}
 ReplyMarkdown MarkdownBlockQuote {{
-    background: {BG};
+    background: {SURFACE_ARES};
     color: {MUTED};
     border-left: outer {FRAME};
     margin: 0;
 }}
-ReplyMarkdown MarkdownTable {{ background: {BG}; color: {BODY}; }}
+ReplyMarkdown MarkdownTable {{ background: {SURFACE_ARES}; color: {BODY}; }}
 ReplyMarkdown MarkdownHorizontalRule {{ color: {FRAME}; }}
-ReplyMarkdown .code_inline {{ color: {PERMANENCE}; background: {BG}; }}
+/* Inline code is coloured: Textual drops the background of inline spans. */
+ReplyMarkdown .code_inline {{ color: {RED}; }}
 ReplyMarkdown .em {{ text-style: italic; }}
-ReplyMarkdown .strong {{ text-style: bold; }}
+ReplyMarkdown .strong {{ color: {HOT}; text-style: bold; }}
 Collapsible {{
     background: {BG};
     border: none;
@@ -259,6 +345,9 @@ Collapsible {{
     margin: 0;
     height: auto;
 }}
+Collapsible.step {{ margin-left: 4; border-left: solid {FRAME}; padding-left: 1; }}
+Collapsible.step.uplink {{ border-left: solid {VIOLET}; }}
+Collapsible.uplink CollapsibleTitle {{ color: {VIOLET}; }}
 CollapsibleTitle {{ color: {MUTED}; background: {BG}; padding: 0; }}
 CollapsibleTitle:hover, CollapsibleTitle:focus {{ color: {BODY}; background: {BG}; }}
 Collapsible > Contents {{ padding: 0 0 0 2; height: auto; }}

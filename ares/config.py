@@ -5,12 +5,13 @@ from typing import List, Optional
 
 DEFAULT_BASE_URL = "http://localhost:11434"
 RECOMMENDED_MODEL = "qwen3.5:4b"
-# In this harness's own evals (evals/RESULTS.md) the recommended module stays in character
-# best, while this one completes more tool tasks. The boot hint names both.
+# In this harness's evals (evals/RESULTS.md, research/task-ledger.md) the recommended module holds
+# character best and does better on multi-step work; this one is the most reliable at short tasks.
+# The boot hint names both.
 TASK_MODEL = "ibm/granite4:3b-h"
 SPEECH_MODEL = "phonon:31m-en"
 SPEECH_SAMPLE_RATE = 24000
-VOICE_FX = "light"
+VOICE_FX = "program"  # the owner's choice by ear; /voice fx switches and saves
 SPEECH_LOCALE = "en-IN"
 
 NUM_CTX = 8192
@@ -36,10 +37,12 @@ class Profile:
 PROFILES = {
     "qwen3.5:4b": Profile(
         True, False,
-        note="best at staying in character; often writes compound commands that need approval",
+        note="holds character best and is the better choice for multi-step work (31% on 4-10 step "
+             "tasks); slower and heavier; often writes compound commands that need approval",
     ),
     "ibm/granite4:3b-h": Profile(
-        True, None, note="most reliable at tool tasks in the evals; plainer voice; no reasoning mode",
+        True, None, note="most reliable at short tasks (1-5 steps); invents content on longer ones "
+                         "(0% on 4-10 step tasks); plainer voice; no reasoning mode",
     ),
     "lfm3:1.7b": Profile(
         True,

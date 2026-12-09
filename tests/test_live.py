@@ -20,7 +20,7 @@ def new_conversation(workspace, tools=False):
     def system(with_tools):
         return build_system_prompt(memories=[], workspace=str(workspace), today="2026-12-09",
                                    tools=with_tools, write_tools=True,
-                                   web_search=False)
+                                  )
     return agent.Conversation(system(False), system(True))
 
 

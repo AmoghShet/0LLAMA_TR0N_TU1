@@ -11,6 +11,7 @@ from ares import store, tools
 from ares.agent import ToolCall
 from ares.permissions import Approval
 from tests.helpers import RecordingIO, idle, make_app, run, submit, transcript
+from ares.tools import child_environment
 from tests.test_tools import box, policy, use  # noqa: F401 - policy is a fixture
 
 ASK = [
@@ -18,7 +19,7 @@ ASK = [
     "cat $'\\x2e\\x2e\\x2fx'", "grep -rl x .*", "ls *(e:'touch x':)", "find . -delete",
     "find -L . -name x", "find . -okdir rm {} ;", "rg foo", "file -f/etc/hosts",
     "git diff --output=x", "cat .env", "grep -r --file=/etc/passwd x .", "grep -rf /etc/passwd .",
-    "cat link", "python3 run.py", "git push", "git branch -D main", "git branch new-name", "git -c core.pager=less log", "ls /tmp", "date",
+    "cat link", "python3 run.py", "git push", "git branch -D main", "git branch new-name", "git -c core.pager=less log", "ls /tmp", "date 0101120026",
     "ls -L .", "cat 'unterminated", "", "echo hi > out.txt", "sleep 1 & ls", "ls\nrm x",
     # found by the independent review
     "grep -eTOP ../outside-secret.txt", "grep --regexp=TOP ../outside-secret.txt", "grep -rS TOP .",
@@ -166,10 +167,18 @@ def test_output_is_kept_in_a_bounded_buffer(policy, project, ares_home, monkeypa
 def test_long_commands_are_rejected_and_the_key_stays_out_of_the_child(policy, project, monkeypatch):
     toolbox = box(policy)
     assert "longer than 1000 characters" in toolbox.validate("run_shell", {"command": "x" * 1001})
-    monkeypatch.setenv("OLLAMA_API_KEY", "sekret-value")
-    io = RecordingIO(approvals=[Approval("yes")])
-    outcome, text = use(toolbox, "run_shell", io=io, command="env")
-    assert outcome == "ran" and "sekret-value" not in text and "PATH=" in text
+    secrets = ["TAVILY_API_KEY", "OLLAMA_API_KEY", "github_token", "AWS_SECRET_ACCESS", "DB_Password",
+               "GOOGLE_APPLICATION_CREDENTIALS"]
+    for name in secrets:
+        monkeypatch.setenv(name, "sekret-value")
+    monkeypatch.setenv("ARES_PLAIN", "visible-value")
+    environment = child_environment()
+    assert not any(name in environment for name in secrets) and environment["ARES_PLAIN"] == "visible-value"
+    for name, shown in (("OLLAMA_API_KEY", ""), ("github_token", ""), ("ARES_PLAIN", "visible-value")):
+        io = RecordingIO(approvals=[Approval("yes")])
+        outcome, text = use(toolbox, "run_shell", io=io, command=f"printenv {name}")
+        assert outcome in ("ran", "failed") and "sekret" not in text
+        assert (shown in text) if shown else text.startswith("exit 1")
 
 
 def test_old_spill_files_are_removed(ares_home):

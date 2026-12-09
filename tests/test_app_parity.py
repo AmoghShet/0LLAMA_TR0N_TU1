@@ -61,13 +61,13 @@ def test_memory_mid_session_is_a_note_and_prompt_stays_frozen(fake, ares_home, w
             await idle(app, pilot)
             sent = fake.requests[-1]["messages"]
             assert sent[0]["content"] == system_before
-            assert any(m["content"] == "[ARES SYSTEM] Memory saved: likes [tron]" for m in sent)
+            assert any(m["content"] == '[ARES SYSTEM] Record saved. The User said: "likes [tron]"' for m in sent)
             assert "1. likes [tron]" in transcript(app)
             await app.handle_command("/clear")
             await pilot.pause(0.6)
             await submit(app, pilot, "third")
             await idle(app, pilot)
-            assert "1. likes [tron]" in fake.requests[-1]["messages"][0]["content"]
+            assert '- The User said: "likes [tron]"' in fake.requests[-1]["messages"][0]["content"]
     run(body())
 
 
@@ -224,7 +224,8 @@ def test_state_file_rules(fake, ares_home, workspace):
             await app.handle_command("/remember x [y]")
             await pilot.pause(0.05)
     run(body())
-    assert json.loads(state_file.read_text()) == {"active_model": None, "ares_memory": ["x [y]"]}
+    assert json.loads(state_file.read_text()) == {"active_model": None, "ares_memory": ["x [y]"],
+                                                 "voice_fx": "program"}
     assert not list(ares_home.glob("*.tmp"))
 
 

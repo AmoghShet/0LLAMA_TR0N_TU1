@@ -92,6 +92,12 @@ def sink(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def no_search_key(monkeypatch):
-    """Tests decide for themselves whether a search key exists; the real one is never used."""
-    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+def no_real_search(monkeypatch):
+    """No test reads the real search key or reaches a real search engine."""
+    import ares.web
+
+    def offline(query):
+        raise RuntimeError("no network in tests")
+
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setattr(ares.web, "ddgs_text", offline)

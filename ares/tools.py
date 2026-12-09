@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import difflib
 import os
 import signal
@@ -53,6 +54,8 @@ class Prepared:
     run: Optional[Callable[[], Awaitable[str]]] = None
     request: Optional[ApprovalRequest] = None
     text: str = ""
+    decided: Optional[Callable[[bool], None]] = None  # told the User's yes or no (not a halt)
+    denied: str = ""  # what the module is told on a no, instead of the generic text
 
 
 @dataclass
@@ -101,8 +104,12 @@ class Toolbox:
             for tool in self._tools.values()
         ]
 
+    def working_names(self) -> List[str]:
+        """Registered tools that can do their job; a refusing tool is registered but offline."""
+        return [name for name in self._tools if name not in self._offline]
+
     def status_lines(self) -> List[str]:
-        lines = [f"{name}: online" for name in self._tools]
+        lines = [f"{name}: online" for name in self.working_names()]
         lines += [f"{name}: offline — {reason}" for name, reason in self._offline.items()]
         return lines
 
@@ -138,13 +145,18 @@ class Toolbox:
                     return f"{name} failed: the argument {key} must be a single line."
         return None
 
-    def display(self, call: Any) -> Text:
-        tool = self._tools[call.name]
+    def label_and_target(self, call: Any) -> Tuple[str, str]:
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return call.name or "?", json.dumps(call.args, ensure_ascii=False, default=str)
         try:
             target = tool.target(call.args)
         except Exception:  # noqa: BLE001 - a target that cannot be resolved is shown as given
-            target = json.dumps(call.args, ensure_ascii=False)
-        return theme.tool_entry(tool.label, target)
+            target = json.dumps(call.args, ensure_ascii=False, default=str)
+        return tool.label, target
+
+    def display(self, call: Any) -> Text:
+        return theme.tool_entry(*self.label_and_target(call))
 
     async def execute(self, call: Any, conv: Any, io: Any) -> Tuple[str, str]:
         tool = self._tools[call.name]
@@ -156,8 +168,12 @@ class Toolbox:
                 approval = await io.approve(prepared.request)
                 if approval.decision == "halt":
                     return "halt", ""
+                if prepared.decided is not None:
+                    prepared.decided(approval.decision != "no")
                 if approval.decision == "no":
                     reason = f" Reason: {approval.reason}" if approval.reason else ""
+                    if prepared.denied:
+                        return "denied", neutralise(prepared.denied + reason)
                     return "denied", "User denied this action." + reason + DENIED_ADVICE
                 if approval.decision == "always":
                     self._grants.add(call.key)
@@ -234,6 +250,9 @@ def _read_lines(path: Path, offset: int, limit: int) -> str:
 def read_file_tool(policy: Policy) -> Tool:
     def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
         path = policy.resolve(args["path"])
+        if policy.private(path):
+            return Prepared("refuse", text="ARES's own records (memories, traces, saved sessions) "
+                                           "cannot be read through tools.")
         offset = args.get("offset", 1)
         limit = min(args.get("limit", READ_MAX_LINES), READ_MAX_LINES)
         if offset < 1 or limit < 1:
@@ -244,7 +263,11 @@ def read_file_tool(policy: Policy) -> Tool:
             raise ToolFailure("it is not a regular file or a folder.")
 
         async def run() -> str:
-            return _list_folder(path) if path.is_dir() else _read_lines(path, offset, limit)
+            if path.is_dir():
+                return _list_folder(path)
+            text = _read_lines(path, offset, limit)
+            conv.remember_file(path, read=True)
+            return text
 
         credential = policy.credential(path)
         if policy.spill(path) or (policy.inside(path) and not credential):
@@ -363,6 +386,10 @@ def _relative(policy: Policy, path: Path) -> str:
     return str(path.relative_to(policy.workspace))
 
 
+OVERWRITE_UNREAD = ("the file exists and has not been read in this session. Read it with read_file first; "
+                    "to change part of it, use edit_file.")
+
+
 def write_file_tool(policy: Policy) -> Tool:
     def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
         path, refusal = _writable_target(policy, args["path"])
@@ -371,6 +398,8 @@ def write_file_tool(policy: Policy) -> Tool:
         content = args["content"]
         if path.exists():
             before_bytes, before_text = _existing_text(path)
+            if not conv.may_overwrite(path):
+                return Prepared("refuse", text=OVERWRITE_UNREAD)
             action = "replace a file"
         else:
             before_bytes, before_text = None, ""
@@ -378,6 +407,7 @@ def write_file_tool(policy: Policy) -> Tool:
 
         async def run() -> str:
             _replace_file(path, before_bytes, content)
+            conv.remember_file(path, read=False)
             lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
             return f"Wrote {lines} lines to {_relative(policy, path)}"
 
@@ -418,6 +448,7 @@ def edit_file_tool(policy: Policy) -> Tool:
 
         async def run() -> str:
             _replace_file(path, before_bytes, after_text)
+            conv.remember_file(path, read=False)
             return f"Replaced 1 occurrence in {_relative(policy, path)}"
 
         return Prepared("ask", run=run, request=ApprovalRequest(
@@ -442,9 +473,18 @@ def edit_file_tool(policy: Policy) -> Tool:
 
 # --- run_shell -----------------------------------------------------------------
 
+SECRET_NAME_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+def child_environment() -> Dict[str, str]:
+    """The environment without anything named like a secret (MONKEY too: better too much than a leak)."""
+    return {k: v for k, v in os.environ.items()
+            if not any(part in k.upper() for part in SECRET_NAME_PARTS)}
+
+
 async def run_process(argv: List[str], cwd: Path, timeout: float) -> Tuple[str, bytes]:
     """Run to completion in its own process group; return (status line, last bytes of output)."""
-    environment = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY"}
+    environment = child_environment()
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(cwd), env=environment, stdin=subprocess.DEVNULL,
@@ -547,26 +587,57 @@ def page_slice(text: str, offset: int) -> Tuple[str, int]:
     return piece.strip("\n"), offset + len(piece)
 
 
-def web_search_tool(key: str) -> Tool:
+def search_text(found: web.Found) -> str:
+    """The provider line, then the results marked untrusted. The app reads the first line back."""
+    return "\n".join([found.header(), UNTRUSTED.format(source=found.provider),
+                      web.format_results(found.results)])
+
+
+SEARCH_DECLINED = ("the User declined web search for this request. Answer without it, from what you "
+                   "know and what the tools on this machine show.")
+
+
+def web_search_tool() -> Tool:
     def prepare(args: Dict[str, Any], conv: Any) -> Prepared:
+        """Asks once per turn unless the User asked for the web; the answer covers the turn."""
         query = args["query"]
+        permission = conv.search_permission
+        if permission is False:
+            return Prepared("refuse", text=SEARCH_DECLINED)
+        asked: List[bool] = []
+
+        def decided(allowed: bool) -> None:
+            conv.search_permission = allowed
+            asked.append(allowed)
+            if not allowed:
+                conv.trace.write("search", provider="none", asked=True, answer="no")
 
         async def run() -> str:
+            approval = {"asked": bool(asked), "answer": "yes" if asked else ""}
             try:
-                results = await web.search(query, key)
+                found = await web.search(query)
             except web.WebError as error:
+                conv.trace.write("search", provider="none", detail=str(error), **approval)
                 raise ToolFailure(str(error)) from None
-            conv.seen_urls.update(result.url for result in results)
-            return UNTRUSTED.format(source=web.SEARCH_PROVIDER) + "\n" + web.format_results(results)
+            conv.trace.write("search", provider=found.provider, detail=found.backup_reason,
+                             results=len(found.results), **approval)
+            conv.seen_urls.update(result.url for result in found.results)
+            return search_text(found)
 
-        return Prepared("auto", run=run)
+        if permission:
+            return Prepared("auto", run=run)
+        return Prepared("ask", run=run, decided=decided, denied=SEARCH_DECLINED, request=ApprovalRequest(
+            action="search the web", target=f'"{query}" — sent to Tavily (DuckDuckGo if Tavily fails)',
+            cwd=""))
 
     return Tool(
         name="web_search",
-        description="Search the web. Returns up to 5 results: title, address and a short extract.",
+        description=("Search the web for facts that change over time or that you do not know. Never for "
+                     "arithmetic, definitions, questions about ARES or the User, or anything already in the "
+                     "conversation. Returns up to 5 results: title, address and a short extract."),
         params={"query": Param(str, True, "What to search for.", max_chars=200, one_line=True)},
         label="UPLINK",
-        target=lambda args: f'"{args.get("query", "")}" via {web.SEARCH_PROVIDER}',
+        target=lambda args: f'"{args.get("query", "")}"',
         prepare=prepare,
     )
 
@@ -609,20 +680,41 @@ def web_fetch_tool() -> Tool:
     )
 
 
+READ_ONLY_REFUSAL = ("write access is offline in this sector. Tell the User to bind a project folder "
+                     "with /sector <folder>. Do not try another tool.")
+
+
+def _refuse_read_only(args: Dict[str, Any], conv: Any) -> Prepared:
+    return Prepared("refuse", text=READ_ONLY_REFUSAL)
+
+
+READ_ONLY_SHELL_REFUSAL = ("this command is not on the read-only list, and only read-only commands run "
+                           "in this sector. Answer without it if you can.")
+
+
+def _read_only_shell(prepare: Callable[[Dict[str, Any], Any], Prepared]) -> Callable[..., Prepared]:
+    """Read-only means read-only, not mute: what the read-only rule runs without asking still runs;
+    anything that would need approval is refused. Not with the write-offline text: a refused `date`
+    taught a module to answer "write access is offline" to everything after it (review R5)."""
+    def guarded(args: Dict[str, Any], conv: Any) -> Prepared:
+        prepared = prepare(args, conv)
+        return prepared if prepared.kind == "auto" else Prepared("refuse", text=READ_ONLY_SHELL_REFUSAL)
+    return guarded
+
+
 def build_toolbox(policy: Policy, paths: store.Paths) -> Toolbox:
     toolbox = Toolbox()
     toolbox.register(read_file_tool(policy))
-    if policy.write_tools:
-        toolbox.register(write_file_tool(policy))
-        toolbox.register(edit_file_tool(policy))
-        toolbox.register(run_shell_tool(policy, paths))
-    else:
-        for name in ("write_file", "edit_file", "run_shell"):
-            toolbox.mark_offline(name, "the sector is read-only; bind a project folder with /sector <folder>")
-    key = os.environ.get("OLLAMA_API_KEY")
-    if key:
-        toolbox.register(web_search_tool(key))
-    else:
-        toolbox.mark_offline("web_search", "set OLLAMA_API_KEY to enable web search")
+    shell = run_shell_tool(policy, paths)
+    for tool in (write_file_tool(policy), edit_file_tool(policy)):
+        if policy.write_tools:
+            toolbox.register(tool)
+        else:
+            # Offered and refused: a small module believes a tool result more than a prompt rule.
+            toolbox.register(dataclasses.replace(tool, prepare=_refuse_read_only))
+            toolbox.mark_offline(tool.name, "the sector is read-only; bind a project folder with /sector <folder>")
+    toolbox.register(shell if policy.write_tools else dataclasses.replace(
+        shell, prepare=_read_only_shell(shell.prepare)))
+    toolbox.register(web_search_tool())
     toolbox.register(web_fetch_tool())
     return toolbox

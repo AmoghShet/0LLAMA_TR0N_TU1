@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 from . import config
-from .prompt import harness_note
+from .prompt import NOTE_MARK, harness_note, neutralise
 from .web import urls_in
 
 MASK_TEXT = "[output of {tool} removed to save context; call again if needed]"
@@ -34,10 +35,31 @@ RESULT_REPEAT = (
 RESULT_STEP_LIMIT = "Not run: step limit reached."
 RESULT_CONTEXT = "Not run: context is full."
 RESULT_INTERRUPTED = "Interrupted by user."
+REREAD_SECONDS = 5.0
 PROFILE_MISMATCH = (
     "profile mismatch: this module reasons even with reasoning off — /think on, or switch module"
 )
-CONTEXT_FULL = "CONTEXT FULL — /clear to start a new session (memories are kept)"
+WEB_WORDS = re.compile(r"\b(web|online|internet|google)\b", re.I)
+
+
+def web_requested(text: str) -> bool:
+    """The User asked for the web in words; "search" alone does not count ("search this folder")."""
+    return bool(WEB_WORDS.search(text))
+
+
+CONTEXT_FULL = ("CONTEXT FULL — /compact summarises the older turns, or /clear starts a new session "
+                "(memories are kept)")
+COMPACT_KEEP_TOKENS = 1500
+COMPACT_NUM_PREDICT = 512
+COMPACT_REQUEST = (
+    "Summarise the conversation above for your own later use: the User's goals, the facts and decisions "
+    "stated, the files and web addresses touched, and anything left unfinished. At most 200 words, plain "
+    "text. Include nothing that was not said."
+)
+COMPACT_NOTE = (
+    "Summary of the earlier part of this conversation, written by you (ARES) when it was compacted. "
+    "It may have lost detail.\n{summary}"
+)
 
 
 class ToolCall:
@@ -59,6 +81,8 @@ class Usage:
     eval_tokens: int = 0
     eval_seconds: float = 0.0
     done_reason: str = ""
+    load_seconds: float = 0.0
+    prompt_eval_seconds: float = 0.0
 
 
 @dataclass
@@ -72,6 +96,7 @@ class TurnResult:
     eval_tokens: int = 0
     eval_seconds: float = 0.0
     seconds: float = 0.0
+    reread_seconds: float = 0.0  # prompt evaluation on later steps that found no cached tokens
 
 
 class TurnIO(Protocol):
@@ -109,6 +134,13 @@ class Conversation:
         self.trace = trace if trace is not None else NullTrace()
         self.last_result: Optional[TurnResult] = None
         self.last_usage = Usage()
+        self.requests = 0
+        self.generation = 0  # bumped when the history is replaced (/compact, /resume)
+        # This turn's answer about web search: True allowed, False declined, None not asked yet.
+        self.search_permission: Optional[bool] = None
+        # Files this conversation may overwrite: path -> ((mtime_ns, size) when last read or written,
+        # index of the read's tool result, None for ARES's own write). See may_overwrite.
+        self.files: Dict[str, Tuple[Tuple[int, int], Optional[int]]] = {}
         self._base_tokens = 0
         self._pending_chars = len(system_tools)
 
@@ -135,18 +167,44 @@ class Conversation:
     def request_messages(self, tools: bool) -> List[Dict[str, Any]]:
         return [{"role": "system", "content": self.system[tools]}] + self.messages
 
+    def replace_messages(self, messages: List[Dict[str, Any]]) -> None:
+        """New history under the same frozen system prompt; the size estimate starts over."""
+        self.messages = messages
+        self.generation += 1
+        self.files = {}  # what was read is no longer in the conversation word for word
+        self._base_tokens = 0
+        self._pending_chars = len(self.system[True]) + sum(
+            len(json.dumps(m, ensure_ascii=False)) for m in messages)
+
+    def remember_file(self, path: Any, *, read: bool) -> None:
+        """Called after read_file returns a file (the result is the next message) or ARES writes one."""
+        stat = path.stat()
+        self.files[str(path)] = ((stat.st_mtime_ns, stat.st_size), len(self.messages) if read else None)
+
+    def may_overwrite(self, path: Any) -> bool:
+        """Read (or written by ARES) in this conversation, and unchanged on disk since."""
+        known = self.files.get(str(path))
+        if known is None:
+            return False
+        stat = path.stat()
+        return known[0] == (stat.st_mtime_ns, stat.st_size)
+
     def mask_old_tool_results(self) -> bool:
         """Blank every substantial tool result except the two most recent ones."""
         substantial = [
-            m for m in self.messages
+            i for i, m in enumerate(self.messages)
             if m.get("role") == "tool" and len(m["content"]) > MASK_MIN_CHARS
             and not m["content"].startswith("[output of ")
         ]
         removed = 0
-        for message in substantial[:-2]:
+        for index in substantial[:-2]:
+            message = self.messages[index]
             content = message["content"]
             message["content"] = MASK_TEXT.format(tool=message.get("tool_name", "tool"))
             removed += len(content) - len(message["content"])
+        masked = set(substantial[:-2])
+        # A read whose result is gone from the conversation no longer counts for overwriting.
+        self.files = {path: known for path, known in self.files.items() if known[1] not in masked}
         self._pending_chars -= removed
         return removed > 0
 
@@ -157,6 +215,7 @@ class _Reply:
     calls: List[ToolCall] = field(default_factory=list)
     usage: Optional[Usage] = None
     error: Optional[str] = None
+    reasoning_chars: int = 0
 
     @property
     def done_reason(self) -> str:
@@ -181,6 +240,7 @@ class _Turn:
     eval_seconds: float = 0.0
     in_flight: Optional[_Reply] = None
     pending: List[ToolCall] = field(default_factory=list)
+    reread_seconds: float = 0.0
 
 
 Exit = Tuple[str, str]
@@ -197,13 +257,16 @@ async def run_turn(
     toolbox: Toolbox,
     io: Any,
     typed: Optional[str] = None,
+    web: bool = False,
 ) -> TurnResult:
-    """`typed` is what the user actually typed, when `text` also carries other material."""
+    """`typed` is what the user actually typed, when `text` also carries other material.
+    `web`: the turn came from /web, so searching needs no question."""
     started = time.monotonic()
     turn = _Turn()
     first_index = len(conv.messages)
     size_before = conv.size_state()
     conv.add({"role": "user", "content": text})
+    conv.search_permission = True if web or web_requested(text if typed is None else typed) else None
     # Only addresses the user typed count as seen; text added around them does not.
     conv.seen_urls.update(urls_in(text if typed is None else typed))
     schemas = toolbox.schemas() if tools_enabled else []
@@ -229,7 +292,7 @@ async def run_turn(
         result = TurnResult(
             status=status, detail=detail, produced=turn.produced, requests=turn.requests,
             calls=turn.calls, eval_tokens=turn.eval_tokens, eval_seconds=turn.eval_seconds,
-            seconds=time.monotonic() - started,
+            seconds=time.monotonic() - started, reread_seconds=turn.reread_seconds,
         )
         if not turn.produced:
             # Nothing came back: drop the prompt so the next turn does not resend it.
@@ -261,7 +324,8 @@ async def _loop(conv: Conversation, turn: _Turn, *, model: str, think: Optional[
         if conv.estimate() > full_at:
             if turn.requests == 0:
                 return "context_full", (
-                    f"PROMPT TOO LARGE — about {conv.estimate()} tokens; the limit is {full_at}"
+                    f"PROMPT TOO LARGE — about {conv.estimate()} tokens; the limit is {full_at}. "
+                    "/compact summarises the older turns, or /clear starts a new session"
                 )
             return "context_full", CONTEXT_FULL
         if turn.requests >= config.MAX_REQUESTS:
@@ -309,6 +373,11 @@ async def _loop(conv: Conversation, turn: _Turn, *, model: str, think: Optional[
                 return exit_
             continue
 
+        if not text and reply.reasoning_chars:
+            # Ollama issue 18916: a reasoning module can stop after reasoning. Asking again
+            # costs another full reasoning pass, so it is reported instead of retried.
+            return "reasoning_only", f"the module reasoned ({reply.reasoning_chars} characters) but gave no answer"
+
         if not text:
             note = NOTE_EMPTY_TOOLS.format(names=", ".join(names)) if names else NOTE_EMPTY
             exit_ = _format_error(conv, turn, io, "empty reply", note)
@@ -336,6 +405,7 @@ async def _request(conv: Conversation, turn: _Turn, *, model: str, think: Option
         async for chunk in stream:
             message = chunk.get("message") or {}
             if message.get("thinking"):
+                reply.reasoning_chars += len(message["thinking"])
                 io.reasoning(message["thinking"])
             if message.get("content"):
                 reply.text += message["content"]
@@ -349,6 +419,8 @@ async def _request(conv: Conversation, turn: _Turn, *, model: str, think: Option
                     eval_tokens=int(chunk.get("eval_count", 0)),
                     eval_seconds=int(chunk.get("eval_duration", 0)) / 1e9,
                     done_reason=str(chunk.get("done_reason", "")),
+                    load_seconds=int(chunk.get("load_duration", 0)) / 1e9,
+                    prompt_eval_seconds=int(chunk.get("prompt_eval_duration", 0)) / 1e9,
                 )
     except asyncio.CancelledError:
         raise
@@ -357,6 +429,11 @@ async def _request(conv: Conversation, turn: _Turn, *, model: str, think: Option
     turn.in_flight = None
 
     if reply.usage is not None:
+        # A later step that re-read the whole context: the prompt cache was lost (W8, R6).
+        if (conv.requests > 0 and reply.usage.cached_tokens == 0
+                and reply.usage.prompt_eval_seconds > REREAD_SECONDS):
+            turn.reread_seconds += reply.usage.prompt_eval_seconds
+        conv.requests += 1
         conv.record_usage(reply.usage)
         turn.eval_tokens += reply.usage.eval_tokens
         turn.eval_seconds += reply.usage.eval_seconds
@@ -367,6 +444,8 @@ async def _request(conv: Conversation, turn: _Turn, *, model: str, think: Option
         num_predict=config.num_predict(think), tools=len(schemas),
         prompt_tokens=usage.prompt_tokens, cached_tokens=usage.cached_tokens,
         eval_tokens=usage.eval_tokens, eval_seconds=round(usage.eval_seconds, 3),
+        load_seconds=round(usage.load_seconds, 3),
+        prompt_eval_seconds=round(usage.prompt_eval_seconds, 3),
         done_reason=usage.done_reason, tool_calls=[c.name for c in reply.calls],
         reply_chars=len(reply.text), error=reply.error,
     )
@@ -468,3 +547,72 @@ def _looks_like_tool_call(text: str, names: List[str]) -> bool:
     if text.startswith(("<tool_call>", "<|tool_call", '{"name":')):
         return True
     return any(text.startswith(name + "(") for name in names)
+
+
+# --- /compact ---------------------------------------------------------------------
+
+
+class CompactError(Exception):
+    """Why nothing was compacted. The conversation is unchanged whenever this is raised."""
+
+
+@dataclass
+class Compacted:
+    summary: str
+    before: int
+    after: int
+    seconds: float
+
+
+def _is_user_turn(message: Dict[str, Any]) -> bool:
+    return message.get("role") == "user" and not str(message.get("content", "")).startswith(NOTE_MARK)
+
+
+def compact_cut(messages: List[Dict[str, Any]]) -> int:
+    """Index of the first message kept word for word: always a user turn, so tool calls stay with
+    their results. At least the last two user turns are kept, more while they fit in about
+    COMPACT_KEEP_TOKENS; at least the first turn is summarised. 0 means nothing older to compact."""
+    turns = [i for i, m in enumerate(messages) if _is_user_turn(m)]
+    if len(turns) < 3:
+        return 0
+    cut = turns[-2]
+    for start in reversed(turns[1:-2]):
+        if len(json.dumps(messages[start:], ensure_ascii=False)) // 4 > COMPACT_KEEP_TOKENS:
+            break
+        cut = start
+    return cut
+
+
+async def compact(conv: Conversation, *, model: str, tools: bool, reasoning_mode: bool,
+                  client: Any) -> Compacted:
+    """Summarise everything before the kept turns, with the older part as the request's prefix.
+
+    `reasoning_mode`: the module has one, so it is switched off here; otherwise it is not mentioned.
+    """
+    cut = compact_cut(conv.messages)
+    if cut == 0:
+        raise CompactError("nothing older to compact: the last two turns are always kept word for word")
+    started = time.monotonic()
+    before = conv.estimate()
+    older, kept = conv.messages[:cut], conv.messages[cut:]
+    request = [{"role": "system", "content": conv.system[tools]}] + older + [harness_note(COMPACT_REQUEST)]
+    summary = ""
+    try:
+        async for chunk in client.chat(model, request, think=False if reasoning_mode else None, tools=None,
+                                       num_predict=COMPACT_NUM_PREDICT):
+            summary += (chunk.get("message") or {}).get("content") or ""
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any failure leaves the history as it was
+        raise CompactError(f"{type(exc).__name__}: {exc}") from None
+    summary = summary.strip()
+    if not summary:
+        raise CompactError("the module returned an empty summary")
+    # Session instructions (/system) are the User's words, not something to summarise away.
+    instructions = [m for m in older if m.get("role") == "system"]
+    note = harness_note(COMPACT_NOTE.format(summary=neutralise(summary)))
+    conv.replace_messages(instructions + [note] + kept)
+    seconds = time.monotonic() - started
+    conv.trace.write("compact", before=before, after=conv.estimate(), seconds=round(seconds, 2),
+                     kept=len(kept), summarised=len(older))
+    return Compacted(summary, before, conv.estimate(), seconds)

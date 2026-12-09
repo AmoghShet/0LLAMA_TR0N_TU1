@@ -10,7 +10,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Vertical
 from textual.content import Content
 from textual.widgets import Input, Label, ListItem, Markdown, Static
 from textual.widgets._markdown import MarkdownFence
@@ -55,10 +55,10 @@ class ReplyEntry(Vertical):
         self._head = Static(Text(theme.WRITE_HEAD, style=theme.HOT), classes="write-head")
 
     def compose(self) -> ComposeResult:
-        with Horizontal(classes="reply-row"):
-            yield Static(Text("◢ ARES", style=f"bold {theme.RED}"), classes="reply-label")
+        yield Static(Text("◢ ARES", style=f"bold {theme.RED}"), classes="reply-label")
+        with Vertical(classes="reply-body"):
             yield self._body
-        yield self._head
+            yield self._head
 
     def on_mount(self) -> None:
         # A worker Textual owns: it is cancelled with the widget, so nothing here can
@@ -128,6 +128,22 @@ class PromptInput(Input):
             index = int(match.group(1)) - 1
             return self.pastes[index] if 0 <= index < len(self.pastes) else match.group(0)
         return PASTE_MARKER.sub(original, text)
+
+    def receiving(self, meter: str) -> None:
+        """While voice input runs, the box itself shows it: hot border, live meter, keys."""
+        self.add_class("-receiving")
+        self.border_title = Text.assemble(("● RECEIVING ", f"bold {theme.HOT}"), (meter, theme.HOT))
+        self.border_subtitle = Text("ctrl+r finish · esc cancel", style=theme.MUTED)
+
+    def received(self, outcome: str) -> None:
+        """`outcome` stays on the border until the next key; empty clears it."""
+        self.remove_class("-receiving")
+        self.border_title = None
+        self.border_subtitle = Text(outcome, style=theme.HOT) if outcome else None
+
+    def on_key(self, event: events.Key) -> None:
+        if not self.has_class("-receiving") and self.border_subtitle:
+            self.border_subtitle = None
 
     def remember(self, text: str) -> None:
         if text and (not self.history or self.history[-1] != text):

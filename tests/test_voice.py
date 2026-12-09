@@ -82,12 +82,12 @@ def test_live_text_fills_the_prompt_and_waits_for_enter(fake, ares_home, workspa
         await pilot.press("ctrl+r")
         await until(lambda: app.prompt.value.endswith("and mo"), pilot)
         assert app.listening and app.prompt.value == "note: hello world and mo"
-        assert "RECEIVING (mic on)" in app.activity.content.plain
+        assert "RECEIVING" in app.prompt._border_title.plain
         await pilot.press("ctrl+r")
         await until(lambda: not app.listening, pilot)
         await pilot.pause(0.1)
         assert not app.listening and app.prompt.value == "note: hello world and more"
-        assert "HEARD — Enter to send" in transcript(app)
+        assert app.prompt._border_subtitle.plain == "HEARD — Enter to send"
         assert fake.requests == []  # nothing is sent until the user presses Enter
         await pilot.press("enter")
         await idle(app, pilot)
@@ -299,7 +299,7 @@ def test_cut_drops_the_sentence_still_being_synthesised(sink):
             return (b"\x10\x20" * 2400)
 
     async def body():
-        transmitter = voice.Transmitter(SlowClient(), sink)
+        transmitter = voice.Transmitter(SlowClient(), sink, "machine")
         worker = asyncio.ensure_future(transmitter.run())
         transmitter.feed("First sentence. Second sentence. ")
         await asyncio.sleep(0.05)   # the first request is in flight

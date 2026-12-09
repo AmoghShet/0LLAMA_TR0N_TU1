@@ -3,4 +3,5 @@ httpx>=0.28
 psutil>=7.1
 numpy>=2.2
 sounddevice>=0.5
+ddgs>=9.16,<10
 pytest>=8.3

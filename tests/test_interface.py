@@ -42,16 +42,18 @@ def screen_colours(app):
 
 
 def on_palette(colour: str) -> bool:
-    """In the palette, or a palette colour dimmed towards the background."""
+    """In the palette, or a palette colour dimmed towards a surface it is drawn on."""
     def rgb(value):
         return [int(value[i:i + 2], 16) for i in (1, 3, 5)]
-    target, base = rgb(colour), rgb(theme.BG)
-    for entry in theme.PALETTE:
-        full = rgb(entry)
-        for step in range(0, 101):
-            mixed = [base[i] + (full[i] - base[i]) * step / 100 for i in range(3)]
-            if all(abs(mixed[i] - target[i]) <= 3 for i in range(3)):
-                return True
+    target = rgb(colour)
+    for surface in (theme.BG, theme.SURFACE, theme.SURFACE_ARES):
+        base = rgb(surface)
+        for entry in theme.PALETTE:
+            full = rgb(entry)
+            for step in range(0, 101):
+                mixed = [base[i] + (full[i] - base[i]) * step / 100 for i in range(3)]
+                if all(abs(mixed[i] - target[i]) <= 3 for i in range(3)):
+                    return True
     return False
 
 
@@ -60,7 +62,7 @@ def test_boot_lines_are_real_checks(fake, ares_home, workspace):
         text = transcript(app)
         assert f"SCAN     ollama at {fake.url} … ok" in text
         assert "TRACK    modules found … 4" in text and "CONNECT  permanence records … 0" in text
-        assert "POPULATE module qwen3.5:4b" in text and "tools: read_file, write_file, edit_file, run_shell, web_fetch" in text
+        assert "POPULATE module qwen3.5:4b" in text and "tools: read_file, write_file, edit_file, run_shell, web_search, web_fetch" in text
         assert app.title == "ARES"
     scenario(fake, ares_home, workspace, steps)
 
@@ -141,15 +143,15 @@ def test_trace_tools_rescan_and_copy_commands(fake, ares_home, workspace, clipbo
         await idle(app, pilot)
         await app.handle_command("/copy")
         assert clipboard == [app.conv.messages[-1]["content"]]
-        assert app.trace_log.display is False  # this module does not reason, so no TRACE pane
-        await app.handle_command("/trace")
-        assert app.trace_log.display is True and "TRACE VISIBLE" in transcript(app)
+        assert app.trace_log.display is True  # always there at 100 columns or more
         await app.handle_command("/trace")
         assert app.trace_log.display is False and "TRACE HIDDEN" in transcript(app)
+        await app.handle_command("/trace")
+        assert app.trace_log.display is True and "TRACE VISIBLE" in transcript(app)
         await app.handle_command("/tools")
         text = transcript(app)
         assert f"Workspace: {workspace}" in text and "run_shell: online" in text
-        assert "Module qwen3.5:4b (profiled): best at staying in character" in text
+        assert "Module qwen3.5:4b (profiled): holds character best" in text
         fake.models.append("new-module:1b")
         await app.handle_command("/rescan")
         await pilot.pause(0.4)
@@ -164,7 +166,8 @@ def test_clear_derezzes_and_keeps_memories(fake, ares_home, workspace):
         await idle(app, pilot)
         await app.handle_command("/clear")
         await pilot.pause(0.7)
-        assert transcript(app) == "· SYSTEM  SESSION DEREZZED — permanence kept"
+        art = theme.word_art(labels=True).plain
+        assert transcript(app) == art + "\n· SYSTEM  SESSION DEREZZED — permanence kept"
         assert app.conv.messages == [] and app.state.memories == ["stays"] and not app.busy
         assert not app.query(ReplyEntry)
     scenario(fake, ares_home, workspace, steps)

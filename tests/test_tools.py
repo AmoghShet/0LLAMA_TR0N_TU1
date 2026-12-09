@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from ares import store
-from ares.agent import ToolCall
+from ares.agent import Conversation, ToolCall
 from ares.permissions import Approval, Policy
 from ares.tools import build_toolbox
 from tests.helpers import RecordingIO, run
@@ -22,12 +22,13 @@ def box(policy):
     return build_toolbox(policy, policy.paths)
 
 
-def use(toolbox, name, io=None, **args):
+def use(toolbox, name, io=None, conv=None, **args):
+    """One tool call; `conv` carries what this conversation has read (a fresh one by default)."""
     call = ToolCall({"function": {"name": name, "arguments": args}})
     problem = toolbox.validate(name, call.args)
     if problem:
         return "invalid", problem
-    return run(toolbox.execute(call, None, io or RecordingIO()))
+    return run(toolbox.execute(call, conv or Conversation("S", "S"), io or RecordingIO()))
 
 
 def test_schemas_are_small_and_stable(policy):
@@ -158,17 +159,29 @@ def test_writes_outside_or_on_protected_paths_are_refused_without_asking(policy,
         assert use(inner_box, "write_file", path=target, content="x")[0] == "refused"
 
 
-def test_home_folder_workspace_registers_no_write_or_shell_tool(ares_home, tmp_path):
+def test_home_folder_workspace_offers_write_tools_that_refuse_at_once(ares_home, tmp_path):
+    """Review R1: the module learns the sector is read-only from a tool result, not only the prompt."""
     for workspace in (Path.home().resolve(), Path.home().resolve().parent):
         toolbox = build_toolbox(Policy(workspace, store.Paths(ares_home), tmp_path / "appsrc", Path.home()), store.Paths(ares_home))
-        assert toolbox.names() == ["read_file", "web_fetch"]
+        assert toolbox.names() == ["read_file", "write_file", "edit_file", "run_shell", "web_search", "web_fetch"]
+        assert toolbox.working_names() == ["read_file", "run_shell", "web_search", "web_fetch"]
         assert any("write_file: offline" in line for line in toolbox.status_lines())
+        assert not any("write_file: online" in line for line in toolbox.status_lines())
+        for name, args in (("write_file", {"path": "x.md", "content": "hello"}),
+                           ("edit_file", {"path": "x.md", "old": "a", "new": "b"})):
+            io = RecordingIO()
+            outcome, text = use(toolbox, name, io=io, **args)
+            assert outcome == "refused" and io.requests == []  # no approval screen, nothing runs
+            assert "write access is offline in this sector" in text and "/sector <folder>" in text
+            assert "Do not try another tool" in text
+    assert not (Path.home() / "x.md").exists()
 
 
 def test_write_file_asks_with_a_real_diff_then_writes(policy, workspace):
     toolbox = box(policy)
+    conv = Conversation("S", "S")  # one conversation: ARES wrote the file, so it may replace it
     io = YES()
-    outcome, text = use(toolbox, "write_file", io=io, path="new/hello.txt", content="ARES online\n")
+    outcome, text = use(toolbox, "write_file", io=io, conv=conv, path="new/hello.txt", content="ARES online\n")
     assert (outcome, text) == ("ran", "Wrote 1 lines to new/hello.txt")
     assert (workspace / "new/hello.txt").read_text() == "ARES online\n"
     request = io.requests[0]
@@ -176,12 +189,12 @@ def test_write_file_asks_with_a_real_diff_then_writes(policy, workspace):
     assert request.diff.splitlines()[0] == "+1 −0" and "+ARES online" in request.diff
 
     io = YES()
-    use(toolbox, "write_file", io=io, path="new/hello.txt", content="ARES offline\nline two\n")
+    use(toolbox, "write_file", io=io, conv=conv, path="new/hello.txt", content="ARES offline\nline two\n")
     assert io.requests[0].action == "replace a file"
     assert io.requests[0].diff.splitlines()[0] == "+2 −1" and "-ARES online" in io.requests[0].diff
 
     io = RecordingIO(approvals=[Approval("no", "keep it")])
-    outcome, text = use(toolbox, "write_file", io=io, path="new/hello.txt", content="x")
+    outcome, text = use(toolbox, "write_file", io=io, conv=conv, path="new/hello.txt", content="x")
     assert outcome == "denied" and (workspace / "new/hello.txt").read_text().startswith("ARES offline")
     assert not list(workspace.rglob("*.ares-tmp"))
 
@@ -195,7 +208,10 @@ def test_a_file_changed_after_the_diff_was_shown_is_not_written(policy, workspac
             target.write_text("someone else wrote this\n")
             return Approval("yes")
 
-    outcome, text = use(box(policy), "write_file", io=Meddler(), path="plan.md", content="two\n")
+    conv = Conversation("S", "S")
+    toolbox = box(policy)
+    assert use(toolbox, "read_file", conv=conv, path="plan.md")[0] == "ran"
+    outcome, text = use(toolbox, "write_file", io=Meddler(), conv=conv, path="plan.md", content="two\n")
     assert outcome == "failed" and "changed after" in text
     assert target.read_text() == "someone else wrote this\n"
 
@@ -257,3 +273,44 @@ def test_a_denied_call_cannot_be_asked_again_in_a_loop(policy, workspace):
     tool_results = [m["content"] for m in conv.messages if m["role"] == "tool"]
     assert tool_results[0].startswith("User denied this action.") and tool_results[1] == agent.RESULT_REPEAT
     assert_one_result_per_call(conv)
+
+
+def test_read_only_sector_runs_read_only_commands_and_refuses_the_rest(ares_home, tmp_path):
+    """Review R5: read-only, not mute. A temp folder stands in for the home folder."""
+    home = tmp_path / "fakehome"
+    home.mkdir()
+    (home / "notes.txt").write_text("alpha\n")
+    paths = store.Paths(home)
+    toolbox = build_toolbox(Policy(home.resolve(), paths, tmp_path / "appsrc", home), paths)
+    io = RecordingIO()
+    outcome, text = use(toolbox, "run_shell", io=io, command="ls")
+    assert outcome == "ran" and "notes.txt" in text and io.requests == []
+    for command in ("date 0101120026", "touch x.md", "rm notes.txt", "ls | head"):
+        outcome, text = use(toolbox, "run_shell", io=io, command=command)
+        assert outcome == "refused" and "not on the read-only list" in text, command
+        assert "write access" not in text and "/sector" not in text
+    assert io.requests == [] and not (home / "x.md").exists() and (home / "notes.txt").exists()
+
+
+def test_ares_records_and_shell_profiles_stay_out_of_reach_in_the_home_folder(tmp_path):
+    """Review R5 / section S: with the home folder as workspace, ARES's own records sit inside it."""
+    home = (tmp_path / "fakehome").resolve()
+    paths = store.Paths(home)
+    for folder in (paths.traces_dir, paths.spill_dir, paths.data_dir / "sessions"):
+        folder.mkdir(parents=True)
+    (paths.data_dir / "sessions" / "s.jsonl").write_text("secret chat\n")
+    paths.state_file.write_text('{"ares_memory": ["private"]}')
+    (paths.spill_dir / "out.txt").write_text("spilled\n")
+    (home / ".zshrc").write_text("export TAVILY_API_KEY=x\n")
+    policy = Policy(home, paths, tmp_path / "appsrc", tmp_path / "elsewhere")  # writable, to test reads only
+    toolbox = build_toolbox(policy, paths)
+    for target in (".ares/sessions/s.jsonl", ".tron_ares_state.json", ".ares", ".ares/traces"):
+        outcome, text = use(toolbox, "read_file", path=target)
+        assert outcome == "refused" and "own records" in text, target
+    assert use(toolbox, "read_file", path=".ares/spill/out.txt")[0] == "ran"
+    io = RecordingIO(approvals=[Approval("no")])
+    assert use(toolbox, "read_file", io=io, path=".zshrc")[0] == "denied" and "credentials" in io.requests[0].action
+    for command in ("cat .ares/sessions/s.jsonl", "cat .tron_ares_state.json", "cat .zshrc", "wc .ares/traces"):
+        assert policy.auto_shell(command) is None, command
+    argv = policy.auto_shell("grep -r chat .")
+    assert "--exclude-dir=.ares" in argv and "--exclude=.tron_ares_state.json" in argv

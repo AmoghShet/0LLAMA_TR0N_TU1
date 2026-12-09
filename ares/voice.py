@@ -123,7 +123,85 @@ def fx_dry(x: np.ndarray, rate: int = config.SPEECH_SAMPLE_RATE) -> np.ndarray:
     return x.astype(np.float32)
 
 
-EFFECTS: Dict[str, Callable[..., np.ndarray]] = {"dry": fx_dry, "light": fx_light, "machine": fx_machine}
+_FRAME, _HOP = 512, 128
+
+
+def _stft(x: np.ndarray) -> np.ndarray:
+    padded = np.pad(x, (_FRAME, _FRAME + _HOP))
+    count = (len(padded) - _FRAME) // _HOP
+    index = np.arange(_FRAME)[None, :] + _HOP * np.arange(count)[:, None]
+    return np.fft.rfft(padded[index] * np.hanning(_FRAME), axis=1)
+
+
+def _istft(spectrum: np.ndarray, length: int) -> np.ndarray:
+    window = np.hanning(_FRAME)
+    frames = np.fft.irfft(spectrum, _FRAME, axis=1) * window
+    out = np.zeros(_HOP * (len(frames) - 1) + _FRAME)
+    norm = np.zeros_like(out)
+    for i, frame in enumerate(frames):
+        out[i * _HOP:i * _HOP + _FRAME] += frame
+        norm[i * _HOP:i * _HOP + _FRAME] += window ** 2
+    return (out / np.maximum(norm, 1e-3))[_FRAME:_FRAME + length]
+
+
+def fx_program(x: np.ndarray, rate: int = config.SPEECH_SAMPLE_RATE, pitch_hz: float = 98.0,
+               bands: int = 28, dry: float = 0.15) -> np.ndarray:
+    """Channel vocoder: the speech's band envelopes on a fixed-pitch harmonic carrier (a monotone
+    program voice), plus a little noise for consonants and some band-limited dry speech for words."""
+    t = np.arange(len(x)) / rate
+    harmonics = np.arange(1, int(7500 // pitch_hz) + 1)
+    carrier = np.zeros(len(x))
+    for k in harmonics:
+        carrier += np.sin(2 * np.pi * k * pitch_hz * t) / np.sqrt(k)
+    carrier /= np.max(np.abs(carrier))
+    carrier += 0.25 * np.random.default_rng(0).standard_normal(len(x))
+    speech, tone = _stft(x), _stft(carrier)
+    edges = np.geomspace(90, 8000, bands + 1)
+    freqs = np.fft.rfftfreq(_FRAME, 1 / rate)
+    shaped = np.zeros_like(tone)
+    for low, high in zip(edges[:-1], edges[1:]):
+        bins = (freqs >= low) & (freqs < high)
+        if not bins.any():
+            continue
+        level = np.sqrt(np.mean(np.abs(speech[:, bins]) ** 2, axis=1, keepdims=True))
+        own = np.sqrt(np.mean(np.abs(tone[:, bins]) ** 2, axis=1, keepdims=True))
+        shaped[:, bins] = tone[:, bins] * level / np.maximum(own, 1e-9)
+    voiced = _istft(shaped, len(x))
+    voiced /= max(float(np.max(np.abs(voiced))), 1e-9)
+    clear = _band(x, rate, 1000, 4000)
+    clear /= max(float(np.max(np.abs(clear))), 1e-9)
+    return _limit((1 - dry) * voiced + dry * clear)
+
+
+def _comb(x: np.ndarray, delay: int, gain: float) -> np.ndarray:
+    """Feedback comb y[n] = x[n] + gain * y[n - delay], one delay-length block at a time."""
+    y = np.array(x, dtype=np.float64)
+    for start in range(delay, len(y), delay):
+        end = min(start + delay, len(y))
+        y[start:end] += gain * y[start - delay:end - delay]
+    return y
+
+
+def fx_grid(x: np.ndarray, rate: int = config.SPEECH_SAMPLE_RATE, ring_hz: float = 30.0,
+            depth: float = 0.5, comb_ms: float = 5.0, comb_gain: float = 0.55,
+            levels: int = 96) -> np.ndarray:
+    """Heavier metal: ring modulation at a low carrier, a resonant comb, light bit reduction."""
+    y = fx_light(x, rate).astype(np.float64)
+    t = np.arange(len(y)) / rate
+    y = (1 - depth) * y + depth * y * np.sin(2 * np.pi * ring_hz * t)
+    y = _comb(y, int(comb_ms / 1000 * rate), comb_gain)
+    y /= max(float(np.max(np.abs(y))), 1e-9)
+    return _limit(np.round(y * levels) / levels)
+
+
+def fx_core(x: np.ndarray, rate: int = config.SPEECH_SAMPLE_RATE) -> np.ndarray:
+    return _limit(0.55 * fx_program(x, rate) + 0.45 * fx_grid(x, rate))
+
+
+EFFECTS: Dict[str, Callable[..., np.ndarray]] = {
+    "dry": fx_dry, "light": fx_light, "machine": fx_machine,
+    "program": fx_program, "grid": fx_grid, "core": fx_core,
+}
 
 
 def speakable(text: str) -> str:
@@ -221,10 +299,10 @@ def make_sink() -> Any:
 class Transmitter:
     """Speaks sentences in order: text -> PCM from the speech model -> effects -> sink."""
 
-    def __init__(self, client: Any, sink: Any) -> None:
+    def __init__(self, client: Any, sink: Any, effect: str) -> None:
         self.client = client
         self.sink = sink
-        self._effect = EFFECTS[config.VOICE_FX]
+        self.effect = effect
         self._queue: asyncio.Queue = asyncio.Queue()
         self._sentences = Sentences()
         self._generation = 0
@@ -257,4 +335,4 @@ class Transmitter:
             if generation != self._generation:
                 continue  # cut while this sentence was being synthesised
             samples = np.frombuffer(pcm, "<i2").astype(np.float32) / 32768
-            self.sink.write(self._effect(samples))
+            self.sink.write(EFFECTS[self.effect](samples))

@@ -16,12 +16,16 @@ from . import store
 CREDENTIAL_PATTERNS = (
     ".env*", "*.pem", "*.key", "*.p12", "id_rsa*", "id_ed25519*", ".netrc", ".npmrc",
     ".git-credentials", "credentials*", "secrets.*",
+    # Shell profiles: where API keys are usually exported (the owner's search key lives in one).
+    ".zshrc", ".zshenv", ".zprofile", ".bashrc", ".bash_profile", ".profile",
 )
 SHELL_FORBIDDEN_CHARS = set(";&|><$`\\\n")
 READ_ONLY_COMMANDS = {
     "ls", "cat", "head", "tail", "wc", "pwd", "stat", "du", "df", "which", "grep", "find",
 }
 GIT_READ_ONLY = {"status", "log", "diff", "show", "rev-parse", "branch"}
+# Information commands that read no files. Each has its own argument rule (info_arguments_ok).
+INFO_COMMANDS = {"date", "whoami", "uname", "uptime", "echo"}
 # "git branch" with a name creates or deletes a branch; only these listing forms are read-only.
 GIT_BRANCH_LISTING = {"--show-current", "-a", "-r", "-v", "-vv", "--list", "-l", "--all"}
 FIND_PATTERN_OPTIONS = {"-name", "-iname", "-path", "-ipath", "-regex", "-iregex"}
@@ -63,10 +67,25 @@ def _within(path: Path, root: Path) -> bool:
     return a == b or a.startswith(b.rstrip("/") + "/")
 
 
+def info_arguments_ok(program: str, arguments: List[str]) -> bool:
+    """date: only -u and one +FORMAT (anything else may set the clock); uname: flags only;
+    whoami, uptime: nothing; echo: any words (no shell runs it, so nothing is redirected)."""
+    if program == "date":
+        formats = [a for a in arguments if a.startswith("+")]
+        return len(formats) <= 1 and all(a == "-u" or a.startswith("+") for a in arguments)
+    if program == "uname":
+        return all(len(a) > 1 and a[0] == "-" and a[1:].isalpha() for a in arguments)
+    if program == "echo":
+        return True
+    return not arguments
+
+
 class Policy:
     def __init__(self, workspace: Path, paths: store.Paths, source_dir: Path, home: Path) -> None:
         self.workspace = workspace
         self.spill_dir = paths.spill_dir.resolve()
+        self._private = [paths.data_dir.resolve(), paths.state_file.resolve()]
+        self._private_names = [paths.data_dir.name, paths.state_file.name]
         self._protected = [paths.data_dir.resolve(), paths.state_file.resolve(),
                            source_dir.resolve()]
         # A workspace that contains the home directory is too wide to write or execute in.
@@ -90,6 +109,11 @@ class Policy:
             return True
         return any(_within(path, root) for root in self._protected)
 
+    def private(self, path: Path) -> bool:
+        """ARES's own records (memories, traces, saved sessions): never read through a tool.
+        Spilled command output is the exception: the module is pointed at it."""
+        return not self.spill(path) and any(_within(path, root) for root in self._private)
+
     def credential(self, path: Path) -> bool:
         name = path.name.casefold()
         return any(fnmatch.fnmatchcase(name, pattern) for pattern in CREDENTIAL_PATTERNS)
@@ -112,6 +136,8 @@ class Policy:
         if not words:
             return None
         program = words[0]
+        if program in INFO_COMMANDS:
+            return words if info_arguments_ok(program, words[1:]) else None
         if program == "git":
             if len(words) < 2 or words[1] not in GIT_READ_ONLY:
                 return None
@@ -161,12 +187,14 @@ class Policy:
                 path = self.resolve(word)
             except (OSError, RuntimeError, ValueError):
                 return None
-            if not self.inside(path) or self.credential(path):
+            if not self.inside(path) or self.credential(path) or self.private(path):
                 return None
 
         if recursive_grep:
             # A recursive search would otherwise print credential files it walks past.
+            # ...and ARES's own records, when the workspace contains them (the home folder).
             words = [words[0], *(f"--exclude={pattern}" for pattern in CREDENTIAL_PATTERNS),
+                     f"--exclude-dir={self._private_names[0]}", f"--exclude={self._private_names[1]}",
                      *words[1:]]
         if program == "git":
             extra = GIT_DIFF_HARDENING if words[1] in ("log", "diff", "show") else []
